@@ -114,7 +114,7 @@ def customer_conversations(user: User = Depends(get_current_user), db: Session =
 
 
 @router.post("/support/conversations", status_code=201)
-def start_conversation(body: StartConversation, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def start_conversation(body: StartConversation, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     prior = db.execute(text("SELECT conversation_id FROM support_idempotency WHERE customer_id=:owner AND idempotency_key=:key"),
                        {"owner": user.id, "key": body.idempotency_key}).scalar_one_or_none()
     if prior:

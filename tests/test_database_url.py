@@ -1,0 +1,46 @@
+from sqlalchemy.engine import make_url
+
+from app.core.config import Settings
+from app.database.url import normalize_database_url
+
+
+def test_railway_postgres_scheme_uses_installed_psycopg2_driver():
+    original = "postgresql://user:p%40ss%3Aword@db.railway.internal:5432/alpa?sslmode=require&application_name=galaxy"
+    normalized = make_url(normalize_database_url(original))
+
+    assert normalized.drivername == "postgresql+psycopg2"
+    assert normalized.username == "user"
+    assert normalized.password == "p@ss:word"
+    assert normalized.host == "db.railway.internal"
+    assert normalized.port == 5432
+    assert normalized.database == "alpa"
+    assert normalized.query == {"sslmode": "require", "application_name": "galaxy"}
+
+
+def test_postgres_alias_uses_installed_driver():
+    normalized = make_url(normalize_database_url("postgres://user:password@127.0.0.1:5432/alpa"))
+
+    assert normalized.drivername == "postgresql+psycopg2"
+    assert normalized.host == "127.0.0.1"
+
+
+def test_explicit_psycopg_driver_is_normalized_to_installed_driver():
+    normalized = make_url(normalize_database_url("postgresql+psycopg://user:password@localhost/alpa"))
+
+    assert normalized.drivername == "postgresql+psycopg2"
+
+
+def test_non_postgresql_urls_keep_their_dialect():
+    normalized = make_url(normalize_database_url("sqlite:///./test.db"))
+
+    assert normalized.drivername == "sqlite"
+    assert normalized.database == "./test.db"
+
+
+def test_application_settings_store_the_normalized_connection_url():
+    configured = Settings(
+        DATABASE_URL="postgresql://user:password@postgres.railway.internal:5432/alpa?sslmode=require"
+    )
+
+    assert make_url(configured.DATABASE_URL).drivername == "postgresql+psycopg2"
+    assert make_url(configured.DATABASE_URL).query["sslmode"] == "require"

@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.database.url import normalize_database_url
+
 
 class Settings(BaseSettings):
     PROJECT_NAME: str = "Alpha Galaxy"
@@ -17,11 +19,17 @@ class Settings(BaseSettings):
     ALPA_HOSTED_SECURITY: bool = False
     ALPA_DEPLOYMENT_PREVIEW: bool = False
     ALPA_CORS_ORIGINS: str = ""
+    ALPA_TRUSTED_HOSTS: str = ""
     SUPPORT_ATTACHMENTS_ENABLED: bool = False
 
     DATABASE_URL: str = (
         "postgresql+psycopg2://postgres:postgres@localhost:5432/galaxyalpa"
     )
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def normalize_postgresql_url(cls, value: str) -> str:
+        return normalize_database_url(value)
 
     REDIS_URL: str = "redis://localhost:6379/0"
 

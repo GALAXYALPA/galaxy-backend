@@ -5,10 +5,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
 from app.database.base import Base
+from app.database.url import normalize_database_url
 
 
 engine = create_engine(
-    settings.DATABASE_URL,
+    normalize_database_url(settings.DATABASE_URL),
     pool_pre_ping=True,
     pool_timeout=5,
     pool_recycle=300,

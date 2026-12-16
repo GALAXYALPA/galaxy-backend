@@ -5,6 +5,7 @@ from sqlalchemy import engine_from_config, pool
 
 from app.core.config import settings
 from app.database.database import Base
+from app.database.url import normalize_database_url
 import app.models
 
 # Alembic configuration
@@ -18,16 +19,14 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 # Use the application's DATABASE_URL from .env
-config.set_main_option(
-    "sqlalchemy.url",
-    settings.DATABASE_URL,
-)
+database_url = normalize_database_url(settings.DATABASE_URL)
+config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
 
 
 def run_migrations_offline() -> None:
     """Run migrations without creating a database connection."""
 
-    url = settings.DATABASE_URL
+    url = database_url
 
     context.configure(
         url=url,

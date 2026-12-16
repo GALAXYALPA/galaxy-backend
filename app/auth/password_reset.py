@@ -2,7 +2,7 @@ import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.auth.security import hash_password
@@ -55,46 +55,22 @@ def reset_password(
 ) -> User:
     token_hash = hash_reset_token(token)
 
-    reset_token = db.scalar(
-        select(PasswordResetToken).where(
-            PasswordResetToken.token_hash == token_hash
-        )
-    )
-
-    if not reset_token:
-        raise ValueError(
-            "Invalid password reset token."
-        )
-
+    owner = db.scalar(select(PasswordResetToken.user_id).where(PasswordResetToken.token_hash == token_hash))
+    if owner is None:
+        raise ValueError("Invalid password reset token.")
+    user = db.scalar(select(User).where(User.id == owner).with_for_update(key_share=True))
+    reset_token = db.scalar(select(PasswordResetToken).where(
+        PasswordResetToken.token_hash == token_hash).with_for_update())
     now = datetime.now(timezone.utc)
-
-    if reset_token.used_at is not None:
-        raise ValueError(
-            "Password reset token has already been used."
-        )
-
-    if reset_token.expires_at <= now:
-        raise ValueError(
-            "Password reset token has expired."
-        )
-
-    user = db.scalar(
-        select(User).where(
-            User.id == reset_token.user_id
-        )
-    )
-
-    if not user:
-        raise ValueError(
-            "User associated with reset token "
-            "was not found."
-        )
+    if not user or not user.is_active or not reset_token or reset_token.used_at or reset_token.expires_at <= now:
+        raise ValueError("Invalid password reset token.")
 
     user.password_hash = hash_password(
         new_password
     )
 
-    reset_token.used_at = now
+    db.execute(update(PasswordResetToken).where(PasswordResetToken.user_id == owner,
+        PasswordResetToken.used_at.is_(None)).values(used_at=now))
 
     db.commit()
     db.refresh(user)

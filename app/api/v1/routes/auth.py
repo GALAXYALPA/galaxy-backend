@@ -1,7 +1,9 @@
 import uuid
+from app.services.referrals import register_profile
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.services.email_service import send_password_reset_email
@@ -11,11 +13,11 @@ from app.auth.password_reset import (
     reset_password,
 )
 from app.auth.security import hash_password, hash_transaction_pin
+from app.auth.transaction_pin import check_transaction_pin
+from app.bytid import lock_user
 from app.database.database import get_db
-from app.models.monnify_account import MonnifyAccount
 from app.models.user import User
 from app.models.wallet import Wallet
-from app.monnify.service import MonnifyService
 from app.schemas.auth import RegisterRequest, RegisterResponse
 from app.schemas.password_reset import (
     ForgotPasswordRequest,
@@ -49,16 +51,6 @@ def register(
     payload: RegisterRequest,
     db: Session = Depends(get_db),
 ):
-    # -------------------------------
-    # KYC validation
-    # -------------------------------
-
-    if not payload.bvn and not payload.nin:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="BVN or NIN is required.",
-        )
-
     # -------------------------------
     # Check email
     # -------------------------------
@@ -101,151 +93,25 @@ def register(
         last_name=payload.last_name,
     )
 
-    db.add(user)
-    db.flush()
-
-    # -------------------------------
-    # Create internal wallet
-    # -------------------------------
-
-    wallet = Wallet(
-        id=uuid.uuid4(),
-        user_id=user.id,
-        currency="NGN",
-        balance=0,
-        status="active",
-    )
-
-    db.add(wallet)
-    db.flush()
-
-    # -------------------------------
-    # Customer name
-    # -------------------------------
-
-    customer_name = " ".join(
-        part
-        for part in (
-            payload.first_name,
-            payload.last_name,
-        )
-        if part
-    ).strip()
-
-    if not customer_name:
-        customer_name = str(payload.email)
-
-    # -------------------------------
-    # Create Monnify reserved account
-    # -------------------------------
-
-    monnify = MonnifyService()
-
+    wallet = Wallet(user_id=user.id, currency="NGN", balance=0, status="active")
     try:
-        response = monnify.create_reserved_account(
-            account_name=customer_name,
-            customer_email=str(payload.email),
-            customer_name=customer_name,
-            bvn=payload.bvn,
-            nin=payload.nin,
-        )
-
-    except Exception as exc:
+        db.add(user)
+        db.flush()
+        register_profile(db, user.id, payload.referral_code)
+        db.add(wallet)
+        db.commit()
+    except IntegrityError as exc:
         db.rollback()
-
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Unable to create Monnify virtual account.",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email or phone number already exists.",
         ) from exc
-
-    # -------------------------------
-    # Validate Monnify response
-    # -------------------------------
-
-    accounts = response.get("accounts") or []
-
-    if not accounts:
-        db.rollback()
-
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Monnify returned no virtual account.",
-        )
-
-    primary_account = accounts[0]
-
-    account_reference = response.get("accountReference")
-    reservation_reference = response.get(
-        "reservationReference"
-    )
-
-    if not account_reference or not reservation_reference:
-        db.rollback()
-
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Monnify returned incomplete account information.",
-        )
-
-    account_number = primary_account.get("accountNumber")
-    bank_name = primary_account.get("bankName")
-    bank_code = primary_account.get("bankCode")
-
-    if not account_number:
-        db.rollback()
-
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Monnify returned no account number.",
-        )
-
-    # -------------------------------
-    # Save Monnify account
-    # -------------------------------
-
-    monnify_account = MonnifyAccount(
-        id=uuid.uuid4(),
-        user_id=user.id,
-        wallet_id=wallet.id,
-        account_reference=account_reference,
-        reservation_reference=reservation_reference,
-        account_name=primary_account.get(
-            "accountName",
-            customer_name,
-        ),
-        account_number=account_number,
-        bank_name=bank_name,
-        bank_code=bank_code,
-        currency=response.get(
-            "currencyCode",
-            "NGN",
-        ),
-        status=response.get(
-            "status",
-            "ACTIVE",
-        ),
-        provider="monnify",
-    )
-
-    db.add(monnify_account)
-
-    # -------------------------------
-    # Commit transaction
-    # -------------------------------
-
-    db.commit()
 
     return RegisterResponse(
         id=str(user.id),
         email=user.email,
         wallet_currency=wallet.currency,
-        account_number=monnify_account.account_number,
-        bank_name=monnify_account.bank_name,
-        bank_code=monnify_account.bank_code,
-        message=(
-            "Account and Monnify virtual account "
-            "created successfully."
-        ),
+        message="Account and NGN wallet created successfully.",
     )
 
 
@@ -282,11 +148,25 @@ def get_me(
     "/transaction-pin",
     response_model=TransactionPinResponse,
 )
+@router.post("/transaction-pin/create", response_model=TransactionPinResponse)
+@router.post("/transaction-pin/change", response_model=TransactionPinResponse)
 def set_transaction_pin(
     payload: SetTransactionPinRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if not lock_user(db, current_user.id):
+        raise HTTPException(403, "Account is inactive.")
+    db.refresh(current_user, attribute_names=["transaction_pin_hash"])
+    if request.url.path.endswith("/create") and current_user.transaction_pin_hash:
+        raise HTTPException(409, "A transaction PIN is already set.")
+    if request.url.path.endswith("/change") and not current_user.transaction_pin_hash:
+        raise HTTPException(409, "Create a transaction PIN before changing it.")
+    if current_user.transaction_pin_hash:
+        if payload.current_pin is None:
+            raise HTTPException(422, "Current transaction PIN is required to change the PIN.")
+        check_transaction_pin(db, current_user, payload.current_pin)
     current_user.transaction_pin_hash = hash_transaction_pin(
         payload.pin
     )
@@ -339,13 +219,8 @@ def forgot_password(
 
         db.commit()
 
-    except Exception as exc:
+    except Exception:
         db.rollback()
-
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Unable to send password reset email.",
-        ) from exc
 
     return ForgotPasswordResponse(
         message=(

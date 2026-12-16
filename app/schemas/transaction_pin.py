@@ -9,10 +9,12 @@ class SetTransactionPinRequest(BaseModel):
         description="4-digit transaction PIN",
     )
 
-    @field_validator("pin")
+    current_pin: str | None = Field(default=None, min_length=4, max_length=4)
+
+    @field_validator("pin", "current_pin")
     @classmethod
-    def validate_pin(cls, value: str) -> str:
-        if not value.isdigit():
+    def validate_pin(cls, value: str | None) -> str | None:
+        if value is not None and not (value.isascii() and value.isdigit()):
             raise ValueError("Transaction PIN must contain exactly 4 digits.")
 
         return value

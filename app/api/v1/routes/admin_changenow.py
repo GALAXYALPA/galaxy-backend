@@ -1,15 +1,19 @@
 from math import ceil
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from pydantic import BaseModel, Field
 
-from app.auth.admin import get_current_admin
+from app.auth.admin import get_current_admin, require_super_admin
+from app.changenow.reconciliation import reconcile_batch, reconcile_exchange, recover_exchange
 from app.database.database import get_db
 from app.models.admin import Admin
 from app.models.crypto_exchange import CryptoExchange
 from app.models.user import User
+from app.services.admin_audit import create_admin_audit_log
 from app.schemas.admin_changenow import (
     AdminChangeNowExchangeDetailResponse,
     AdminChangeNowExchangeListItem,
@@ -199,6 +203,10 @@ def get_changenow_exchange(
         rate_id=exchange.rate_id,
 
         provider_response=exchange.provider_response,
+        payin_hash=exchange.payin_hash,
+        payout_hash=exchange.payout_hash,
+        refund_hash=exchange.refund_hash,
+        checked_at=exchange.checked_at,
 
         created_at=exchange.created_at,
         updated_at=exchange.updated_at,
@@ -212,8 +220,9 @@ def get_changenow_exchange(
 def update_changenow_exchange_status(
     exchange_id: UUID,
     payload: AdminChangeNowExchangeStatusUpdate,
+    request: Request,
     db: Session = Depends(get_db),
-    admin: Admin = Depends(get_current_admin),
+    admin: Admin = Depends(require_super_admin),
 ):
     exchange = db.scalar(
         select(CryptoExchange).where(
@@ -247,9 +256,14 @@ def update_changenow_exchange_status(
             detail="Status cannot be empty",
         )
 
-    exchange.status = new_status
-
-    db.add(exchange)
+    exchange, changed = reconcile_exchange(db, exchange_id, allow_correction=True)
+    if exchange.status != new_status.lower():
+        raise HTTPException(409, "ChangeNOW has not confirmed that status.")
+    if changed:
+        create_admin_audit_log(
+            db, admin, "reconcile", "changenow_exchange", str(exchange_id),
+            description=f"Provider confirmed status {exchange.status}.", request=request,
+        )
     db.commit()
     db.refresh(exchange)
 
@@ -285,3 +299,47 @@ def update_changenow_exchange_status(
         created_at=exchange.created_at,
         updated_at=exchange.updated_at,
     )
+
+
+class RecoveryRequest(BaseModel):
+    provider_transaction_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,255}$")
+
+
+@router.post("/exchanges/{exchange_id}/reconcile")
+def reconcile_single_exchange(
+    exchange_id: UUID, request: Request,
+    admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
+):
+    exchange, changed = reconcile_exchange(db, exchange_id)
+    create_admin_audit_log(
+        db, admin, "reconcile", "changenow_exchange", str(exchange_id),
+        description=f"Provider returned status {exchange.status}.", request=request,
+    )
+    db.commit()
+    return {"id": str(exchange_id), "status": exchange.status, "changed": changed}
+
+
+@router.post("/reconcile")
+def reconcile_pending_exchanges(
+    admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
+):
+    return reconcile_batch(db)
+
+
+@router.post("/exchanges/{exchange_id}/recover")
+def recover_uncertain_exchange(
+    exchange_id: UUID, payload: RecoveryRequest, request: Request,
+    admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
+):
+    try:
+        exchange = recover_exchange(db, exchange_id, payload.provider_transaction_id)
+        create_admin_audit_log(
+            db, admin, "recover", "changenow_exchange", str(exchange_id),
+            description="Linked provider-confirmed exchange correlation.", request=request,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "This ChangeNOW ID is already mapped.") from None
+    return {"id": str(exchange.id), "provider_transaction_id": exchange.provider_transaction_id,
+            "status": exchange.status}

@@ -1,5 +1,7 @@
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth.admin import get_current_admin
@@ -16,6 +18,17 @@ router = APIRouter(
     prefix="/admin/audit",
     tags=["Admin Audit"],
 )
+
+
+SAFE_AUDIT_FIELDS = {"status", "previous_status", "old_status", "new_status", "old_is_active", "new_is_active", "state", "kind", "version",
+                     "previous_version", "provider_confirmed", "proposal", "refund_id",
+                     "provider_reference", "evidence_reference", "kyc_attempt_id"}
+
+
+def audit_metadata(data):
+    return {key: value for key, value in (data or {}).items()
+            if key in SAFE_AUDIT_FIELDS and type(value) in (str, bool, int)
+            and (not isinstance(value, str) or re.fullmatch(r"[A-Za-z0-9._:/-]{1,150}", value))} or None
 
 
 @router.get(
@@ -56,7 +69,6 @@ def admin_list_audit_logs(
             (AdminAuditLog.action.ilike(search_term))
             | (AdminAuditLog.resource_type.ilike(search_term))
             | (AdminAuditLog.resource_id.ilike(search_term))
-            | (AdminAuditLog.description.ilike(search_term))
             | (Admin.email.ilike(search_term))
             | (Admin.first_name.ilike(search_term))
             | (Admin.last_name.ilike(search_term))
@@ -77,20 +89,10 @@ def admin_list_audit_logs(
             AdminAuditLog.admin_id == admin_id
         )
 
-    rows = db.execute(
-        query.order_by(
-            AdminAuditLog.created_at.desc()
-        )
-    ).all()
-
-    total = len(rows)
-
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
     offset = (page - 1) * page_size
-
-    paginated_rows = rows[
-        offset:offset + page_size
-    ]
-
+    paginated_rows = db.execute(query.order_by(AdminAuditLog.created_at.desc(), AdminAuditLog.id)
+                                .offset(offset).limit(page_size)).all()
     total_pages = (
         (total + page_size - 1) // page_size
         if total > 0
@@ -107,10 +109,10 @@ def admin_list_audit_logs(
             action=audit_log.action,
             resource_type=audit_log.resource_type,
             resource_id=audit_log.resource_id,
-            description=audit_log.description,
-            ip_address=audit_log.ip_address,
-            user_agent=audit_log.user_agent,
-            extra_data=audit_log.extra_data,
+            description=None,
+            ip_address=None,
+            user_agent=None,
+            extra_data=audit_metadata(audit_log.extra_data),
             created_at=audit_log.created_at,
         )
         for audit_log, audit_admin in paginated_rows
@@ -162,9 +164,9 @@ def admin_get_audit_log(
         action=audit_log.action,
         resource_type=audit_log.resource_type,
         resource_id=audit_log.resource_id,
-        description=audit_log.description,
-        ip_address=audit_log.ip_address,
-        user_agent=audit_log.user_agent,
-        extra_data=audit_log.extra_data,
+        description=None,
+        ip_address=None,
+        user_agent=None,
+        extra_data=audit_metadata(audit_log.extra_data),
         created_at=audit_log.created_at,
     )

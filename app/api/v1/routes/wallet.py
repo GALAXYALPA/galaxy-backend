@@ -1,13 +1,15 @@
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
+from app.auth.ngn import has_ngn_eligibility
 from app.database.database import get_db
 from app.models.monnify_account import MonnifyAccount
+from app.models.monnify_deposit import MonnifyDeposit
+from app.models.paystack import PaystackDeposit
 from app.models.user import User
 from app.models.wallet import Wallet
 from app.schemas.wallet import TransactionResponse, WalletResponse
@@ -18,12 +20,6 @@ router = APIRouter(
     prefix="/wallet",
     tags=["Wallet"],
 )
-
-
-class WalletTransactionRequest(BaseModel):
-    amount: Decimal = Field(gt=0)
-    reference: str = Field(min_length=3, max_length=100)
-    description: str | None = None
 
 
 @router.get(
@@ -46,14 +42,24 @@ def get_wallet(
             detail="Wallet not found.",
         )
 
-    monnify_account = db.scalar(
-        select(MonnifyAccount).where(
-            MonnifyAccount.user_id == current_user.id,
-            MonnifyAccount.wallet_id == wallet.id,
+    monnify_account = None
+    if has_ngn_eligibility(db, current_user.id):
+        monnify_account = db.scalar(
+            select(MonnifyAccount).where(
+                MonnifyAccount.user_id == current_user.id,
+                MonnifyAccount.wallet_id == wallet.id,
+            )
         )
-    )
 
+    held_deposits = None
+    if wallet.currency == "NGN":
+        paystack_held, monnify_held = held_expressions()
+        paystack, monnify = db.execute(select(
+            paystack_held, monnify_held,
+        ).select_from(Wallet).where(Wallet.id == wallet.id)).one()
+        held_deposits = (Decimal(paystack) / 100 + monnify).quantize(Decimal("0.01"))
     return WalletResponse(
+        held_deposits=held_deposits,
         id=wallet.id,
         user_id=wallet.user_id,
         currency=wallet.currency,
@@ -77,6 +83,41 @@ def get_wallet(
             else None
         ),
     )
+
+
+def held_expressions():
+    paystack_held = select(func.coalesce(func.sum(PaystackDeposit.amount_kobo), 0)).where(
+        PaystackDeposit.wallet_id == Wallet.id,
+        PaystackDeposit.mode == "live",
+        PaystackDeposit.status == "held",
+    ).correlate(Wallet).scalar_subquery()
+    monnify_held = select(func.coalesce(func.sum(MonnifyDeposit.amount), 0)).join(
+        MonnifyAccount, MonnifyAccount.id == MonnifyDeposit.account_id,
+    ).where(
+        MonnifyAccount.wallet_id == Wallet.id,
+        MonnifyDeposit.currency == "NGN",
+        MonnifyDeposit.status == "held",
+    ).correlate(Wallet).scalar_subquery()
+    return paystack_held, monnify_held
+
+
+@router.get("/funding-balances")
+def funding_balances(
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    paystack_held, monnify_held = held_expressions()
+    row = db.execute(select(Wallet.balance, Wallet.status, paystack_held, monnify_held).where(
+        Wallet.user_id == current_user.id, Wallet.currency == "NGN",
+    )).one_or_none()
+    if row is None:
+        raise HTTPException(404, "NGN wallet not found.")
+    available, wallet_status, paystack, monnify = row
+    return {"currency": "NGN", "wallet_status": wallet_status,
+            "available_kobo": str(int(available * 100)),
+            "held_deposits_kobo": str(int(paystack + monnify * 100))}
 
 
 @router.get(
@@ -103,99 +144,3 @@ def get_wallet_transactions(
         db,
         wallet_id=wallet.id,
     )
-
-
-@router.post(
-    "/credit",
-    response_model=TransactionResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def credit_wallet(
-    payload: WalletTransactionRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    wallet = db.scalar(
-        select(Wallet).where(
-            Wallet.user_id == current_user.id
-        )
-    )
-
-    if not wallet:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Wallet not found.",
-        )
-
-    try:
-        transaction = WalletService.credit(
-            db,
-            wallet_id=wallet.id,
-            amount=payload.amount,
-            reference=payload.reference,
-            description=payload.description,
-        )
-
-        db.commit()
-        db.refresh(transaction)
-
-        return transaction
-
-    except HTTPException:
-        db.rollback()
-        raise
-
-    except Exception:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Unable to credit wallet.",
-        )
-
-
-@router.post(
-    "/debit",
-    response_model=TransactionResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-def debit_wallet(
-    payload: WalletTransactionRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    wallet = db.scalar(
-        select(Wallet).where(
-            Wallet.user_id == current_user.id
-        )
-    )
-
-    if not wallet:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Wallet not found.",
-        )
-
-    try:
-        transaction = WalletService.debit(
-            db,
-            wallet_id=wallet.id,
-            amount=payload.amount,
-            reference=payload.reference,
-            description=payload.description,
-        )
-
-        db.commit()
-        db.refresh(transaction)
-
-        return transaction
-
-    except HTTPException:
-        db.rollback()
-        raise
-
-    except Exception:
-        db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Unable to debit wallet.",
-        )

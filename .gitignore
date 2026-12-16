@@ -30,4 +30,8 @@ Thumbs.db
 
 # Local databases
 *.sqlite
-*.sqlite3
+*.sqlite3.phase4-postgres/
+.phase6-postgres/
+.env.*
+!.env.example
+*.pyc

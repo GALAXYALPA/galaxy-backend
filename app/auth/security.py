@@ -60,30 +60,10 @@ def decode_access_token(token: str) -> str | None:
             token,
             settings.SECRET_KEY,
             algorithms=["HS256"],
+            options={"require": ["sub", "exp"]},
         )
 
         subject = payload.get("sub")
-
-        print("=== JWT DEBUG ===")
-        print("JWT decoded successfully")
-        print("JWT subject:", subject)
-        print("JWT payload:", payload)
-        print("=================")
-
-        if not subject:
-            print("JWT DEBUG: No 'sub' found in token")
-            return None
-
-        return str(subject)
-
-    except jwt.ExpiredSignatureError:
-        print("JWT DEBUG: Token has expired")
-        return None
-
-    except jwt.InvalidSignatureError:
-        print("JWT DEBUG: Invalid signature - SECRET_KEY mismatch")
-        return None
-
-    except jwt.InvalidTokenError as exc:
-        print("JWT DEBUG: Invalid token:", exc)
+        return str(subject) if subject else None
+    except jwt.InvalidTokenError:
         return None

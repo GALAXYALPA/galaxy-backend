@@ -1,3 +1,12 @@
+from decimal import Decimal, InvalidOperation
+
+from fastapi import Path, Request
+from app.auth.admin import require_super_admin
+from app.models.transaction import Transaction
+from app.monnify.service import MonnifyService
+from app.services.admin_audit import create_admin_audit_log
+from app.wallet.service import WalletService
+
 from math import ceil
 from uuid import UUID
 
@@ -270,3 +279,41 @@ def update_monnify_account_status(
         created_at=account.created_at,
         updated_at=account.updated_at,
     )
+
+
+@router.post("/withdrawals/{reference}/reconcile")
+def reconcile_legacy_withdrawal(
+    request: Request, reference: str = Path(min_length=1, max_length=100),
+    admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
+):
+    query = select(Transaction).where(
+        Transaction.reference == reference, Transaction.provider == "monnify",
+        Transaction.transaction_type == "withdrawal", Transaction.direction == "debit",
+    )
+    transaction = db.scalar(query.with_for_update().execution_options(populate_existing=True))
+    if transaction is None:
+        raise HTTPException(404, "Monnify withdrawal not found.")
+    try:
+        data = MonnifyService().get_single_transfer_status(reference=reference)
+        amount = Decimal(str(data["amount"]))
+        if data.get("reference") != reference or data.get("currency") != transaction.currency or amount != transaction.amount:
+            raise ValueError
+    except (RuntimeError, ValueError, TypeError, KeyError, InvalidOperation):
+        raise HTTPException(502, "Unable to confirm the Monnify withdrawal.") from None
+
+    status = data.get("status")
+    if status in ("SUCCESS", "COMPLETED"):
+        if transaction.status in ("failed", "reversed"):
+            raise HTTPException(409, "The provider outcome conflicts with the historical ledger.")
+        transaction.status = "completed"
+    elif status in ("FAILED", "REVERSED", "EXPIRED"):
+        if transaction.status == "completed" and status != "REVERSED":
+            raise HTTPException(409, "The provider outcome conflicts with the historical ledger.")
+        if transaction.status != "reversed":
+            transaction.status = "reversed" if status == "REVERSED" else "failed"
+        WalletService.refund_withdrawal(db, transaction=transaction, description="Verified Monnify withdrawal refund")
+    create_admin_audit_log(db, admin, "reconcile", "monnify_withdrawal", reference, request=request,
+                           extra_data={"status": transaction.status})
+    result = {"reference": reference, "status": transaction.status, "transaction_id": transaction.id}
+    db.commit()
+    return result

@@ -1,5 +1,8 @@
 from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlsplit
 
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -7,6 +10,14 @@ class Settings(BaseSettings):
     PROJECT_NAME: str = "Alpha Galaxy"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = True
+    ACCOUNTING_POSTING_ENABLED: bool = False
+    REFERRALS_MONETARY_ENABLED: bool = False
+    REFERRALS_WEBSITE_ORIGIN: str = ""
+    LEGACY_OPENING_FIXTURE_ENABLED: bool = False
+    ALPA_HOSTED_SECURITY: bool = False
+    ALPA_DEPLOYMENT_PREVIEW: bool = False
+    ALPA_CORS_ORIGINS: str = ""
+    SUPPORT_ATTACHMENTS_ENABLED: bool = False
 
     DATABASE_URL: str = (
         "postgresql+psycopg2://postgres:postgres@localhost:5432/galaxyalpa"
@@ -17,7 +28,29 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "CHANGE_THIS_IN_PRODUCTION"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
 
+    # Paystack
+    PAYSTACK_BASE_URL: str = "https://api.paystack.co"
+    PAYSTACK_SECRET_KEY: SecretStr = SecretStr("")
+    PAYSTACK_PUBLIC_KEY: str = ""
+    PAYSTACK_WEBHOOK_SECRET: SecretStr = SecretStr("")
+    TOPIFY_SANDBOX_ENABLED: bool = False
+    TOPIFY_SECRET_KEY: SecretStr = SecretStr("")
+    TOPIFY_WEBHOOK_SECRET: SecretStr = SecretStr("")
+    TOPIFY_TIMEOUT_SECONDS: float = Field(8, ge=1, le=30)
+    PAYSTACK_ENABLED: bool = False
+    PAYSTACK_LIVE_ENABLED: bool = False
+    PAYSTACK_DVA_ENABLED: bool = False
+    PAYSTACK_WITHDRAWALS_ENABLED: bool = False
+    PAYSTACK_WITHDRAWAL_MIN_KOBO: int | None = Field(None, ge=100, le=10**15)
+    PAYSTACK_WITHDRAWAL_MAX_KOBO: int | None = Field(None, ge=100, le=10**15)
+    PAYSTACK_WITHDRAWAL_DAILY_KOBO: int | None = Field(None, ge=100, le=10**15)
+    PAYSTACK_WITHDRAWAL_FEE_KOBO: int | None = Field(None, ge=0, le=10**15)
+    PAYSTACK_DVA_BANK_SLUG: str = ""
+    PAYSTACK_MIN_KOBO: int = Field(10000, ge=100, le=10**15)
+    PAYSTACK_MAX_KOBO: int = Field(100000000, ge=100, le=10**15)
+
     # Monnify
+    MONNIFY_WITHDRAWALS_ENABLED: bool = False
     MONNIFY_BASE_URL: str = ""
     MONNIFY_API_KEY: str = ""
     MONNIFY_SECRET_KEY: str = ""
@@ -27,14 +60,27 @@ class Settings(BaseSettings):
     BTPASS_BASE_URL: str = ""
     BTPASS_API_KEY: str = ""
 
+    # BytID
+    BYTID_API_KEY: str = ""
+    BYTID_WEBHOOK_SECRET: str = ""
+    BYTID_ENVIRONMENT: Literal["live", "sandbox"] = "live"
+    BYTID_REDIRECT_URL: str = ""
+
     # ChangeNOW
-    CHANGENOW_BASE_URL: str = ""
+    CHANGENOW_BASE_URL: str = "https://api.changenow.io"
+    CHANGENOW_LIVE_ENABLED: bool = False
+    CHANGENOW_WEBHOOK_ALLOW_UNSIGNED: bool = False
+    CHANGENOW_PARTNER_PAYLOAD_ENABLED: bool = False
     CHANGENOW_API_KEY: str = ""
     CHANGENOW_WEBHOOK_SECRET: str = ""
 
     # Bigisub
     BIGISUB_BASE_URL: str = ""
     BIGISUB_API_KEY: str = ""
+    BIGISUB_PURCHASES_ENABLED: bool = False
+    BIGISUB_VERIFIED_SERVICES: str = ""
+    BIGISUB_MERCHANT_PIN: SecretStr = SecretStr("")
+    BIGISUB_VOUCHER_KEY: SecretStr = SecretStr("")
 
     # Other crypto provider
     CRYPTO_API_BASE_URL: str = ""
@@ -50,6 +96,16 @@ class Settings(BaseSettings):
 
     # Frontend
     FRONTEND_URL: str = "http://localhost:3000"
+
+    @field_validator("BYTID_REDIRECT_URL")
+    @classmethod
+    def validate_bytid_redirect(cls, value: str) -> str:
+        if value:
+            parts = urlsplit(value)
+            if (parts.scheme != "https" or not parts.hostname or parts.username is not None
+                    or "#" in value or any(character.isspace() for character in value)):
+                raise ValueError("BytID redirect must be an HTTPS URL with no credentials or fragment.")
+        return value
 
     model_config = SettingsConfigDict(
         env_file=".env",

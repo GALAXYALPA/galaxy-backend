@@ -5,8 +5,22 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.models.paystack import PaystackDeposit
+from app.models.paystack_withdrawal import PaystackWithdrawal
 from app.models.transaction import Transaction
 from app.models.wallet import Wallet
+
+
+def ensure_spendable(db: Session, wallet_id: uuid.UUID) -> None:
+    review = db.scalar(select(PaystackDeposit.reference).where(
+        PaystackDeposit.wallet_id == wallet_id,
+        PaystackDeposit.mode == "live", PaystackDeposit.review.is_(True),
+    ).limit(1))
+    conflict = db.scalar(select(PaystackWithdrawal.reference).join(
+        Transaction, Transaction.id == PaystackWithdrawal.transaction_id,
+    ).where(Transaction.wallet_id == wallet_id, PaystackWithdrawal.status == "conflict").limit(1))
+    if review is not None or conflict is not None:
+        raise HTTPException(409, "Wallet spending is restricted pending payment review.")
 
 
 class WalletService:
@@ -34,6 +48,7 @@ class WalletService:
             select(Wallet)
             .where(Wallet.id == wallet_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
         if not wallet:
@@ -78,6 +93,7 @@ class WalletService:
         provider: str | None = None,
         provider_reference: str | None = None,
         description: str | None = None,
+        compliance_adjustment: bool = False,
     ) -> Transaction:
 
         if amount <= Decimal("0.00"):
@@ -90,6 +106,7 @@ class WalletService:
             select(Wallet)
             .where(Wallet.id == wallet_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
         if not wallet:
@@ -98,6 +115,8 @@ class WalletService:
                 detail="Wallet not found.",
             )
 
+        if not compliance_adjustment:
+            ensure_spendable(db, wallet_id)
         balance_before = wallet.balance
 
         if balance_before < amount:
@@ -152,6 +171,7 @@ class WalletService:
             select(Wallet)
             .where(Wallet.id == wallet_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
 
         if not wallet:
@@ -166,6 +186,7 @@ class WalletService:
                 detail="Wallet is not active.",
             )
 
+        ensure_spendable(db, wallet_id)
         balance_before = wallet.balance
 
         if balance_before < amount:
@@ -198,6 +219,34 @@ class WalletService:
         db.add(transaction)
 
         return transaction
+
+    @staticmethod
+    def refund_withdrawal(db: Session, *, transaction: Transaction, description: str) -> Transaction:
+        original = db.get(Transaction, transaction.id, with_for_update=True)
+        if (
+            original is None or original.transaction_type != "withdrawal" or original.direction != "debit"
+            or original.status not in ("failed", "reversed")
+        ):
+            raise HTTPException(409, "Withdrawal has no confirmed refundable outcome.")
+        reference = f"withdrawal-refund-{original.id}"
+        existing = db.scalar(select(Transaction).where(Transaction.reference == reference))
+        if existing is None and original.provider == "monnify":
+            matches = db.scalars(select(Transaction).where(
+                Transaction.wallet_id == original.wallet_id, Transaction.provider == "monnify",
+                Transaction.direction == "credit", Transaction.transaction_type == "withdrawal_refund",
+                Transaction.provider_reference == original.reference,
+            )).all()
+            if len(matches) > 1 or (matches and matches[0].amount != original.amount):
+                raise HTTPException(409, "Historical withdrawal refund requires ledger review.")
+            if matches:
+                existing = matches[0]
+        if existing is not None:
+            return existing
+        return WalletService.credit(
+            db, wallet_id=original.wallet_id, amount=original.amount, reference=reference,
+            transaction_type="withdrawal_refund", provider=original.provider,
+            provider_reference=original.reference, description=description,
+        )
 
     @staticmethod
     def get_transactions(

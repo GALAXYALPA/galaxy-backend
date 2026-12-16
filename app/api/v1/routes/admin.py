@@ -1,11 +1,13 @@
+from app.auth.sessions import issue_session
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import String, cast, func, select
 from sqlalchemy.orm import Session
 
-from app.auth.admin import get_current_admin
-from app.auth.security import create_access_token, verify_password
+from app.auth.admin import get_current_admin, require_super_admin
+from app.auth.ngn import ngn_review_action
+from app.auth.security import verify_password
 from app.database.database import get_db
 from app.models.admin import Admin
 from app.models.transaction import Transaction
@@ -110,9 +112,7 @@ def admin_login(
     db.commit()
     db.refresh(admin)
 
-    access_token = create_access_token(
-        str(admin.id)
-    )
+    access_token = issue_session(db, admin.id, "admin")
 
     return AdminLoginResponse(
         access_token=access_token,
@@ -164,6 +164,9 @@ def admin_list_users(
     page: int = 1,
     page_size: int = 20,
     search: str | None = None,
+    active: bool | None = None,
+    email_verified: bool | None = None,
+    ngn_approved: bool | None = None,
     admin: Admin = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
@@ -191,9 +194,19 @@ def admin_list_users(
             | (User.last_name.ilike(search_term))
         )
 
-    total = len(
-        db.scalars(query).all()
-    )
+    if active is not None:
+        query = query.where(User.is_active.is_(active))
+    if email_verified is not None:
+        query = query.where(User.email_verified_at.is_not(None) if email_verified else User.email_verified_at.is_(None))
+    if ngn_approved is not None:
+        approved = ngn_review_action(cast(User.id, String)) == "ngn_eligibility_approved"
+        active_wallet = select(Wallet.id).where(
+            Wallet.user_id == User.id, Wallet.currency == "NGN", func.lower(Wallet.status) == "active",
+        ).exists()
+        eligible = func.coalesce(approved, False) & User.is_active & active_wallet
+        query = query.where(eligible if ngn_approved else ~eligible)
+
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
 
     offset = (page - 1) * page_size
 
@@ -301,7 +314,7 @@ def admin_update_user_status(
     user_id: str,
     payload: AdminUserStatusUpdate,
     request: Request,
-    admin: Admin = Depends(get_current_admin),
+    admin: Admin = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ):
     user = db.scalar(
@@ -504,7 +517,7 @@ def admin_update_wallet_status(
     wallet_id: str,
     payload: AdminWalletStatusUpdate,
     request: Request,
-    admin: Admin = Depends(get_current_admin),
+    admin: Admin = Depends(require_super_admin),
     db: Session = Depends(get_db),
 ):
     wallet = db.scalar(

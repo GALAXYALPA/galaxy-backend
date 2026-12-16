@@ -1,7 +1,8 @@
 import uuid
 from datetime import datetime, timezone
+from decimal import Decimal
 
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -10,6 +11,27 @@ from app.database.base import Base
 
 class CryptoExchange(Base):
     __tablename__ = "crypto_exchanges"
+    __table_args__ = (
+        UniqueConstraint("user_id", "idempotency_key", name="uq_crypto_exchange_idempotency"),
+        Index("ix_crypto_exchange_intent", "user_id", "intent_fingerprint"),
+        Index("ix_crypto_exchange_checked_at", "checked_at"),
+    )
+
+    idempotency_key: Mapped[str | None] = mapped_column(String(100))
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    intent_fingerprint: Mapped[str | None] = mapped_column(String(64))
+    flow: Mapped[str | None] = mapped_column(String(20))
+    destination_extra_id: Mapped[str | None] = mapped_column(String(255))
+    refund_extra_id: Mapped[str | None] = mapped_column(String(255))
+    payin_memo_required: Mapped[bool | None] = mapped_column(Boolean)
+    deposit_valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reconcile_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    callback_digest: Mapped[str | None] = mapped_column(String(64))
+    provider_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    payin_hash: Mapped[str | None] = mapped_column(String(255))
+    payout_hash: Mapped[str | None] = mapped_column(String(255))
+    refund_hash: Mapped[str | None] = mapped_column(String(255))
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -57,12 +79,12 @@ class CryptoExchange(Base):
         nullable=True,
     )
 
-    from_amount: Mapped[float] = mapped_column(
+    from_amount: Mapped[Decimal] = mapped_column(
         Numeric(30, 18),
         nullable=False,
     )
 
-    to_amount: Mapped[float | None] = mapped_column(
+    to_amount: Mapped[Decimal | None] = mapped_column(
         Numeric(30, 18),
         nullable=True,
     )

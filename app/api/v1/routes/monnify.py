@@ -9,6 +9,8 @@ from fastapi import (
     Depends,
     Header,
     HTTPException,
+    Path,
+    Query,
     Request,
     status,
 )
@@ -17,16 +19,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
-from app.auth.security import verify_transaction_pin
+from app.auth.transaction_pin import check_transaction_pin
 from app.core.config import settings
-from app.database.database import SessionLocal, get_db
+from app.auth.ngn import has_ngn_eligibility, require_ngn_wallet_eligible
+from app.database.database import get_db
 from app.models.monnify_account import MonnifyAccount
-from app.models.transaction import Transaction
+from app.models.monnify_deposit import MonnifyDeposit
 from app.models.user import User
 from app.models.wallet import Wallet
 from app.models.withdrawal_bank_account import (
     WithdrawalBankAccount,
 )
+from app.monnify.deposits import deposit_summary, read_payment, record_payment, release_deposit
 from app.monnify.service import MonnifyService
 from app.schemas.withdrawal import (
     WithdrawalRequest,
@@ -73,17 +77,7 @@ def verify_signature(
     raw_body: bytes,
     signature: str | None,
 ) -> bool:
-    """
-    Verify Monnify webhook signature.
-
-    Sandbox webhook requests may not contain the signature
-    header, so sandbox requests are allowed without one.
-    """
-
-    if not signature:
-        if "sandbox" in settings.MONNIFY_BASE_URL.lower():
-            return True
-
+    if not signature or not signature.isascii() or not settings.MONNIFY_SECRET_KEY:
         return False
 
     expected_signature = hmac.new(
@@ -281,7 +275,7 @@ def save_withdrawal_bank_account(
 )
 def withdraw(
     payload: WithdrawalRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_ngn_wallet_eligible),
     db: Session = Depends(get_db),
 ):
     """
@@ -305,24 +299,11 @@ def withdraw(
     # 1. Transaction PIN must exist
     # ---------------------------------------------------------
 
-    if not current_user.transaction_pin_hash:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Transaction PIN has not been set.",
-        )
-
-    # ---------------------------------------------------------
-    # 2. Verify transaction PIN
-    # ---------------------------------------------------------
-
-    if not verify_transaction_pin(
-        payload.transaction_pin,
-        current_user.transaction_pin_hash,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid transaction PIN.",
-        )
+    if settings.PAYSTACK_WITHDRAWALS_ENABLED:
+        raise HTTPException(409, "New withdrawals use Paystack.")
+    if not settings.MONNIFY_WITHDRAWALS_ENABLED:
+        raise HTTPException(503, "Monnify withdrawals are disabled.")
+    check_transaction_pin(db, current_user, payload.transaction_pin)
 
     # ---------------------------------------------------------
     # 3. Parse saved bank account ID
@@ -659,234 +640,78 @@ def withdraw(
     )
 
 
-@router.post(
-    "/webhook",
-    status_code=status.HTTP_200_OK,
-)
-async def monnify_webhook(
+async def signed_event(
     request: Request,
-    monnify_signature: str | None = Header(
-        default=None,
-        alias="monnify-signature",
-    ),
+    signature: str | None = Header(default=None, alias="monnify-signature"),
+) -> dict:
+    body = await request.body()
+    if not verify_signature(body, signature):
+        raise HTTPException(401, "Invalid Monnify webhook signature.")
+    try:
+        payload = json.loads(body, parse_float=Decimal)
+        if isinstance(payload, dict):
+            return payload
+    except (ValueError, UnicodeError):
+        pass
+    raise HTTPException(400, "Invalid Monnify event.")
+
+
+@router.post("/webhook")
+def monnify_webhook(payload: dict = Depends(signed_event), db: Session = Depends(get_db)):
+    data = payload.get("eventData")
+    if payload.get("eventType") != "SUCCESSFUL_TRANSACTION":
+        return {"status": "ignored"}
+    if not isinstance(data, dict) or not isinstance(data.get("product"), dict):
+        raise HTTPException(400, "Invalid Monnify payment event.")
+    if data["product"].get("type") != "RESERVED_ACCOUNT" or data.get("paymentStatus") not in ("PAID", "OVERPAID"):
+        return {"status": "ignored"}
+
+    payment = read_payment(data, 400)
+    deposit = record_payment(db, payment)
+    account = db.get(MonnifyAccount, deposit.account_id)
+    summary = deposit_summary(deposit)
+    db.commit()
+    if deposit.status == "held" and has_ngn_eligibility(db, account.user_id):
+        try:
+            deposit = release_deposit(db, payment.reference)
+            summary = deposit_summary(deposit)
+            db.commit()
+        except HTTPException:
+            # The committed hold remains available for reconciliation or release.
+            db.rollback()
+    return summary
+
+
+@router.get("/deposits")
+def customer_deposits(
+    before: str | None = Query(default=None, max_length=100),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    raw_body = await request.body()
-
-    if not verify_signature(
-        raw_body,
-        monnify_signature,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=(
-                "Invalid Monnify webhook "
-                "signature."
-            ),
-        )
-
-    try:
-        payload = json.loads(
-            raw_body
-        )
-
-    except json.JSONDecodeError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid JSON payload.",
-        )
-
-    event_type = payload.get(
-        "eventType"
+    query = (
+        select(MonnifyDeposit).join(MonnifyAccount, MonnifyDeposit.account_id == MonnifyAccount.id)
+        .where(MonnifyAccount.user_id == current_user.id)
     )
+    if before is not None:
+        query = query.where(MonnifyDeposit.reference < before)
+    return [deposit_summary(deposit) for deposit in db.scalars(
+        query.order_by(MonnifyDeposit.reference.desc()).limit(100)
+    )]
 
-    if event_type != "SUCCESSFUL_TRANSACTION":
-        return {
-            "status": "ignored",
-            "message": "Event type not handled.",
-        }
 
-    event_data = payload.get(
-        "eventData"
-    ) or {}
+@router.post("/deposits/{reference}/release")
+def release_customer_deposit(
+    reference: str = Path(min_length=1, max_length=100),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    deposit = release_deposit(db, reference, customer_id=current_user.id)
+    summary = deposit_summary(deposit)
+    db.commit()
+    return summary
 
-    product = event_data.get(
-        "product"
-    ) or {}
 
-    if product.get(
-        "type"
-    ) != "RESERVED_ACCOUNT":
-        return {
-            "status": "ignored",
-            "message": (
-                "Transaction is not for "
-                "a reserved account."
-            ),
-        }
 
-    if event_data.get(
-        "paymentStatus"
-    ) != "PAID":
-        return {
-            "status": "ignored",
-            "message": (
-                "Payment is not completed."
-            ),
-        }
-
-    account_reference = product.get(
-        "reference"
-    )
-
-    transaction_reference = event_data.get(
-        "transactionReference"
-    )
-
-    amount_paid = event_data.get(
-        "amountPaid"
-    )
-
-    currency = event_data.get(
-        "currency",
-        "NGN",
-    )
-
-    if not account_reference:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "Missing reserved account "
-                "reference."
-            ),
-        )
-
-    if not transaction_reference:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "Missing transaction "
-                "reference."
-            ),
-        )
-
-    if amount_paid is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "Missing payment amount."
-            ),
-        )
-
-    amount = Decimal(
-        str(amount_paid)
-    )
-
-    if amount <= Decimal("0.00"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid payment amount.",
-        )
-
-    db: Session = SessionLocal()
-
-    try:
-        existing_transaction = db.scalar(
-            select(Transaction).where(
-                Transaction.reference
-                == transaction_reference
-            )
-        )
-
-        if existing_transaction:
-            return {
-                "status": "already_processed",
-                "transaction_id": str(
-                    existing_transaction.id
-                ),
-            }
-
-        account = db.scalar(
-            select(MonnifyAccount).where(
-                MonnifyAccount.account_reference
-                == account_reference
-            )
-        )
-
-        if not account:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=(
-                    "Monnify reserved account "
-                    "not found."
-                ),
-            )
-
-        if account.status.upper() != "ACTIVE":
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=(
-                    "Monnify account is not active."
-                ),
-            )
-
-        if account.currency != currency:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Currency mismatch.",
-            )
-
-        transaction = WalletService.credit(
-            db,
-            wallet_id=account.wallet_id,
-            amount=amount,
-            reference=transaction_reference,
-            transaction_type="deposit",
-            provider="monnify",
-            provider_reference=event_data.get(
-                "paymentReference"
-            ),
-            description=(
-                event_data.get(
-                    "paymentDescription"
-                )
-                or "Monnify bank transfer deposit"
-            ),
-        )
-
-        db.commit()
-        db.refresh(transaction)
-
-        return {
-            "status": "processed",
-            "transaction_id": str(
-                transaction.id
-            ),
-            "wallet_id": str(
-                account.wallet_id
-            ),
-            "amount": str(amount),
-            "currency": currency,
-        }
-
-    except HTTPException:
-        db.rollback()
-        raise
-
-    except Exception:
-        db.rollback()
-
-        raise HTTPException(
-            status_code=(
-                status.HTTP_500_INTERNAL_SERVER_ERROR
-            ),
-            detail=(
-                "Unable to process "
-                "Monnify webhook."
-            ),
-        )
-
-    finally:
-        db.close()
 @router.get(
     "/banks",
 )

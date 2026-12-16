@@ -31,9 +31,9 @@ class BigisubClient:
     # ============================================================
 
     def _handle_response(self, response: httpx.Response) -> dict:
-        if response.is_error:
+        if not response.is_success:
             raise RuntimeError(
-                f"Bigisub HTTP {response.status_code}: {response.text}"
+                f"Bigisub HTTP {response.status_code}"
             )
 
         return response.json()
@@ -54,7 +54,7 @@ class BigisubClient:
 
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=30.0,
         ) as client:
             response = client.post(
@@ -72,7 +72,7 @@ class BigisubClient:
     def get_wallet_balance(self) -> dict:
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=30.0,
         ) as client:
             response = client.get(
@@ -104,7 +104,7 @@ class BigisubClient:
 
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=60.0,
         ) as client:
             response = client.post(
@@ -122,7 +122,7 @@ class BigisubClient:
     def get_data_plans(self) -> dict:
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=30.0,
         ) as client:
             response = client.get(
@@ -139,7 +139,7 @@ class BigisubClient:
     def get_cable_plans(self) -> dict:
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=30.0,
         ) as client:
             response = client.get(
@@ -156,7 +156,7 @@ class BigisubClient:
     def get_recharge_pin_plans(self) -> dict:
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=30.0,
         ) as client:
             response = client.get(
@@ -173,7 +173,7 @@ class BigisubClient:
     def get_result_checker_prices(self) -> dict:
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=30.0,
         ) as client:
             response = client.get(
@@ -190,7 +190,7 @@ class BigisubClient:
     def get_smile_plans(self) -> dict:
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=30.0,
         ) as client:
             response = client.get(
@@ -207,7 +207,7 @@ class BigisubClient:
     def get_betting_billers(self) -> dict:
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=30.0,
         ) as client:
             response = client.get(
@@ -237,7 +237,7 @@ class BigisubClient:
 
         with httpx.Client(
             http2=False,
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=60.0,
         ) as client:
             response = client.post(

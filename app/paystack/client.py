@@ -1,0 +1,80 @@
+import hashlib
+import hmac
+import re
+import time
+
+import httpx
+from fastapi import HTTPException
+
+from app.core.config import settings
+
+
+REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.=-]{0,99}")
+CUSTOMER_CODE = re.compile(r"CUS_[A-Za-z0-9]{1,90}")
+
+
+def mode() -> str:
+    key = settings.PAYSTACK_SECRET_KEY.get_secret_value()
+    if key.startswith("sk_live_"):
+        return "live"
+    if key.startswith("sk_test_"):
+        return "test"
+    raise HTTPException(503, "Paystack is not configured.")
+
+
+def enabled() -> str:
+    if not settings.PAYSTACK_ENABLED:
+        raise HTTPException(503, "Paystack is disabled.")
+    current = mode()
+    if current == "live" and not settings.PAYSTACK_LIVE_ENABLED:
+        raise HTTPException(503, "Live Paystack operations are disabled.")
+    return current
+
+
+def api(method: str, path: str, *, missing_ok: bool = False, envelope: bool = False, invalid_account: bool = False, **kwargs):
+    enabled()
+    if settings.PAYSTACK_BASE_URL.rstrip("/") != "https://api.paystack.co":
+        raise HTTPException(503, "Invalid Paystack API origin.")
+    try:
+        result = httpx.request(
+            method, "https://api.paystack.co" + path,
+            headers={"Authorization": "Bearer " + settings.PAYSTACK_SECRET_KEY.get_secret_value()},
+            timeout=httpx.Timeout(8, connect=3),
+            **kwargs,
+        )
+        if result.status_code == 404 and missing_ok:
+            return None
+        if invalid_account and result.status_code in (400, 422):
+            raise HTTPException(422, "Paystack could not resolve this bank account.")
+        result.raise_for_status()
+        response = result.json()
+        if isinstance(response, dict) and response.get("status") is True:
+            return response if envelope else response.get("data", {})
+    except (httpx.HTTPError, ValueError):
+        pass
+    raise HTTPException(502, "Paystack could not confirm the request.")
+
+
+def valid_signature(body: bytes, legacy: str | None, signed: str | None) -> bool:
+    secret = settings.PAYSTACK_WEBHOOK_SECRET.get_secret_value()
+    if secret:
+        if not secret.startswith("whsec_") or not signed or not signed.isascii() or len(signed) > 4096:
+            return False
+        fields = [part.strip().split("=", 1) for part in signed.split(",")]
+        timestamps = [value for key, value in (field for field in fields if len(field) == 2) if key == "t"]
+        if len(timestamps) != 1 or not re.fullmatch(r"[0-9]{1,12}", timestamps[0]):
+            return False
+        timestamp = timestamps[0]
+        if abs(time.time() - int(timestamp)) > 300:
+            return False
+        wanted = hmac.new(secret.encode(), timestamp.encode() + b"." + body, hashlib.sha512).hexdigest()
+        return any(
+            hmac.compare_digest(wanted, match.group(1))
+            for name, value in (field for field in fields if len(field) == 2)
+            if name == "v1" and (match := re.fullmatch(r"whk_[A-Za-z0-9_-]+:([a-f0-9]{128})", value))
+        )
+    if not legacy or not re.fullmatch(r"[a-f0-9]{128}", legacy):
+        return False
+    mode()
+    key = settings.PAYSTACK_SECRET_KEY.get_secret_value()
+    return hmac.compare_digest(hmac.new(key.encode(), body, hashlib.sha512).hexdigest(), legacy)

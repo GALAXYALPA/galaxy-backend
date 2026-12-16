@@ -3,7 +3,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.security import decode_access_token
+from app.auth.sessions import authenticate
 from app.database.database import get_db
 from app.models.admin import Admin
 
@@ -17,14 +17,7 @@ def get_current_admin(
 ) -> Admin:
     token = credentials.credentials
 
-    admin_id = decode_access_token(token)
-
-    if not admin_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired admin access token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+    admin_id, _ = authenticate(db, token, "admin")
 
     admin = db.scalar(
         select(Admin).where(Admin.id == admin_id)

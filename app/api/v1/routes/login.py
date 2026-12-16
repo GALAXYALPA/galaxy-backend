@@ -1,8 +1,9 @@
+from app.auth.sessions import issue_session
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth.security import verify_password, create_access_token
+from app.auth.security import verify_password
 from app.database.database import get_db
 from app.models.user import User
 from app.schemas.login import LoginRequest, LoginResponse
@@ -47,9 +48,7 @@ def login(
             detail="Account is inactive",
         )
 
-    access_token = create_access_token(
-        subject=str(user.id)
-    )
+    access_token = issue_session(db, user.id, "customer")
 
     return LoginResponse(
         access_token=access_token,

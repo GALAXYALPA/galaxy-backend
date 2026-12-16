@@ -12,6 +12,7 @@ class WalletResponse(BaseModel):
     user_id: UUID
     currency: str
     balance: Decimal
+    held_deposits: Decimal | None = None
     status: str
     created_at: datetime
     updated_at: datetime

@@ -1,255 +1,228 @@
-from app.changenow.client import ChangeNOWClient
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
+import re
+from urllib.parse import urlsplit
+
+from fastapi import HTTPException
+
+from app.changenow.client import ChangeNOWClient, ProviderError
+
+
+IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9._-]{0,49}")
+PROVIDER_ID = re.compile(r"[A-Za-z0-9_-]{1,255}")
+FUNDING_STATES = {"new", "waiting"}
+REVIEW_STATES = {"hold", "verifying"}
+TERMINAL_STATES = {"finished", "failed", "refunded", "expired"}
+PROGRESS = ["new", "waiting", "confirming", "exchanging", "sending", "finished"]
+KNOWN_STATES = set(PROGRESS) | REVIEW_STATES | TERMINAL_STATES
+
+
+def amount_or_none(value) -> Decimal | None:
+    try:
+        amount = Decimal(str(value))
+        if amount.is_finite() and 0 <= amount < Decimal("1e12"):
+            return amount
+    except (ValueError, TypeError, InvalidOperation):
+        pass
+    return None
+
+
+def provider_datetime(value) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return result if result.utcoffset() is not None else None
+        except ValueError:
+            pass
+    return None
+
+
+def bounded_text(value, limit: int) -> str | None:
+    return value if isinstance(value, str) and 0 < len(value) <= limit and value.isprintable() else None
+
+
+def provider_icon(value: object) -> str | None:
+    if not isinstance(value, str) or len(value) > 500:
+        return None
+    try:
+        url = urlsplit(value)
+        host = url.hostname or ""
+        if (url.scheme == "https" and (host == "changenow.io" or host.endswith(".changenow.io"))
+                and url.netloc == host and not url.query and not url.fragment
+                and url.path.lower().endswith((".svg", ".png", ".webp"))):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def code(value: str) -> str:
+    result = value.strip().lower()
+    if not IDENTIFIER.fullmatch(result):
+        raise HTTPException(422, "Invalid asset or network identifier.")
+    return result
+
+
+def amount_text(value: Decimal) -> str:
+    whole, dot, fraction = format(value, "f").partition(".")
+    fraction = fraction.rstrip("0")
+    return whole + (dot + fraction if fraction else "")
+
+
+def enforce_limits(amount: Decimal, minimum: Decimal, maximum: Decimal | None) -> None:
+    if amount < minimum or (maximum is not None and amount > maximum):
+        raise HTTPException(422, "Amount is outside the ChangeNOW limits.")
 
 
 class ChangeNOWService:
     def __init__(self):
         self.client = ChangeNOWClient()
 
-    # ========================================================
-    # GET AVAILABLE CURRENCIES
-    # ========================================================
+    def read(self, path: str, params: dict) -> dict:
+        try:
+            data = self.client.request("GET", path, params=params)
+        except ProviderError as exc:
+            if exc.status_code in (400, 404):
+                raise HTTPException(422, "ChangeNOW could not validate or support this request.") from None
+            if exc.status_code in (401, 403, 429):
+                raise HTTPException(503, "ChangeNOW capability is temporarily unavailable.") from None
+            raise HTTPException(502, "ChangeNOW request could not be confirmed.") from None
+        if not isinstance(data, dict):
+            raise HTTPException(502, "Invalid ChangeNOW response.")
+        return data
 
-    def get_currencies(self) -> list:
-        return self.client.get_available_currencies()
+    def get_currencies(self, flow: str = "standard") -> list[dict]:
+        try:
+            data = self.client.get_available_currencies(flow)
+        except ProviderError:
+            raise HTTPException(502, "ChangeNOW currency catalogue is unavailable.") from None
+        if not isinstance(data, list):
+            raise HTTPException(502, "Invalid ChangeNOW currency catalogue.")
+        result = []
+        for item in data:
+            if not isinstance(item, dict) or item.get("isFiat") is not False:
+                continue
+            ticker, network = item.get("ticker"), item.get("network")
+            if not all(isinstance(value, str) and IDENTIFIER.fullmatch(value) for value in (ticker, network)):
+                continue
+            if flow == "fixed-rate" and item.get("supportsFixedRate") is not True:
+                continue
+            result.append({
+                "ticker": ticker, "network": network, "name": bounded_text(item.get("name"), 200) or ticker,
+                "image": provider_icon(item.get("image")),
+                "buy": item.get("buy") is True, "sell": item.get("sell") is True,
+                "isFiat": False, "supportsFixedRate": item.get("supportsFixedRate") is True,
+                "hasExternalId": item.get("hasExternalId") is True,
+                "isExtraIdSupported": item.get("isExtraIdSupported") is True,
+                "tokenContract": bounded_text(item.get("tokenContract"), 255),
+                "legacyTicker": bounded_text(item.get("legacyTicker"), 50),
+            })
+        if not result:
+            raise HTTPException(502, "ChangeNOW returned no eligible crypto assets.")
+        return result
 
-    # ========================================================
-    # VALIDATE CURRENCY PAIR
-    # ========================================================
+    def asset(self, catalogue: list[dict], ticker: str, network: str | None, direction: str) -> dict:
+        ticker = code(ticker)
+        network = code(network) if network is not None else None
+        matches = [item for item in catalogue if item["ticker"] == ticker
+                   and (network is None or item["network"] == network)]
+        if len(matches) > 1:
+            raise HTTPException(422, "Select an explicit network for this currency.")
+        if not matches or not matches[0][direction]:
+            raise HTTPException(422, "Currency and network are unavailable for this direction.")
+        return matches[0]
 
-    def validate_currency_pair(
-        self,
-        *,
-        from_currency: str,
-        to_currency: str,
-        from_network: str | None = None,
-        to_network: str | None = None,
-    ) -> dict:
-        currencies = self.get_currencies()
+    def validate_currency_pair(self, *, from_currency: str, to_currency: str, from_network=None, to_network=None,
+                               flow: str = "standard") -> dict:
+        catalogue = self.get_currencies(flow)
+        source = self.asset(catalogue, from_currency, from_network, "sell")
+        target = self.asset(catalogue, to_currency, to_network, "buy")
+        if (source["ticker"], source["network"]) == (target["ticker"], target["network"]):
+            raise HTTPException(422, "Choose different source and destination assets.")
+        return {"valid": True, "from": source, "to": target}
 
-        from_currency = from_currency.lower().strip()
-        to_currency = to_currency.lower().strip()
-
-        from_matches = [
-            currency
-            for currency in currencies
-            if currency.get("ticker", "").lower()
-            == from_currency
-            and currency.get("sell") is True
-            and (
-                not from_network
-                or currency.get("network", "").lower()
-                == from_network.lower().strip()
-            )
-        ]
-
-        to_matches = [
-            currency
-            for currency in currencies
-            if currency.get("ticker", "").lower()
-            == to_currency
-            and currency.get("buy") is True
-            and (
-                not to_network
-                or currency.get("network", "").lower()
-                == to_network.lower().strip()
-            )
-        ]
-
-        if not from_matches:
-            raise ValueError(
-                "Unsupported source currency/network: "
-                f"{from_currency}/"
-                f"{from_network or 'default'}"
-            )
-
-        if not to_matches:
-            raise ValueError(
-                "Unsupported destination currency/network: "
-                f"{to_currency}/"
-                f"{to_network or 'default'}"
-            )
-
+    @staticmethod
+    def pair_params(pair: dict, flow: str) -> dict:
         return {
-            "valid": True,
-            "from": from_matches[0],
-            "to": to_matches[0],
+            "fromCurrency": pair["from"]["ticker"], "fromNetwork": pair["from"]["network"],
+            "toCurrency": pair["to"]["ticker"], "toNetwork": pair["to"]["network"], "flow": flow,
         }
 
-    # ========================================================
-    # CREATE EXCHANGE
-    # ========================================================
+    @staticmethod
+    def match_pair(response: dict, params: dict) -> None:
+        if any(response.get(key) != value for key, value in params.items()):
+            raise HTTPException(502, "ChangeNOW returned a different pair or rate flow.")
 
-    def create_exchange(
-        self,
-        *,
-        from_currency: str,
-        to_currency: str,
-        from_amount: str,
-        address: str,
-        from_network: str | None = None,
-        to_network: str | None = None,
-        extra_id: str | None = None,
-        refund_address: str | None = None,
-        refund_extra_id: str | None = None,
-        user_id: str | None = None,
-        contact_email: str | None = None,
-        source: str | None = None,
-        flow: str = "standard",
-        exchange_type: str = "direct",
-        rate_id: str | None = None,
-    ) -> dict:
-        self.validate_currency_pair(
-            from_currency=from_currency,
-            to_currency=to_currency,
-            from_network=from_network,
-            to_network=to_network,
-        )
+    def limits(self, params: dict) -> tuple[Decimal, Decimal | None]:
+        data = self.read("/v2/exchange/range", params)
+        self.match_pair(data, params)
+        minimum, maximum = amount_or_none(data.get("minAmount")), amount_or_none(data.get("maxAmount"))
+        if not minimum or "maxAmount" not in data or (data["maxAmount"] is not None
+                                                      and (maximum is None or maximum < minimum)):
+            raise HTTPException(502, "Invalid ChangeNOW exchange limits.")
+        return minimum, maximum
 
-        return self.client.create_exchange(
-            from_currency=from_currency,
-            to_currency=to_currency,
-            from_amount=from_amount,
-            address=address,
-            from_network=from_network,
-            to_network=to_network,
-            extra_id=extra_id,
-            refund_address=refund_address,
-            refund_extra_id=refund_extra_id,
-            user_id=user_id,
-            contact_email=contact_email,
-            source=source,
-            flow=flow,
-            exchange_type=exchange_type,
-            rate_id=rate_id,
-        )
-
-    # ========================================================
-    # GET EXCHANGE STATUS
-    # ========================================================
-
-    def get_exchange_status(
-        self,
-        transaction_id: str,
-    ) -> dict:
-        return self.client.get_exchange_status(
-            transaction_id
-        )
-
-    # ========================================================
-    # NORMALIZE STATUS
-    # ========================================================
-
-    def normalize_status(
-        self,
-        status: str | None,
-    ) -> str:
-        if not status:
-            return "unknown"
-
-        normalized = status.lower().strip()
-
-        status_map = {
-            "waiting": "waiting",
-            "confirming": "confirming",
-            "exchanging": "exchanging",
-            "sending": "sending",
-            "finished": "finished",
-            "failed": "failed",
-            "refunded": "refunded",
-            "expired": "expired",
-            "hold": "hold",
+    def quote(self, params: dict, amount: Decimal) -> dict:
+        query = {**params, "type": "direct", "fromAmount": amount_text(amount)}
+        if params["flow"] == "fixed-rate":
+            query["useRateId"] = "true"
+        data = self.read("/v2/exchange/estimated-amount", query)
+        self.match_pair(data, {**params, "type": "direct"})
+        estimated = amount_or_none(data.get("toAmount"))
+        if not estimated or amount_or_none(data.get("fromAmount")) != amount:
+            raise HTTPException(502, "ChangeNOW returned a mismatched quote amount.")
+        return {
+            "to_amount": estimated, "deposit_fee": amount_or_none(data.get("depositFee")),
+            "withdrawal_fee": amount_or_none(data.get("withdrawalFee")),
+            "rate_id": bounded_text(data.get("rateId"), 255), "valid_until": provider_datetime(data.get("validUntil")),
+            "warning": bounded_text(data.get("warningMessage"), 500),
         }
 
-        return status_map.get(
-            normalized,
-            normalized,
-        )
+    def validate_address(self, asset: dict, address: str, memo: str | None) -> dict:
+        if not address.isascii() or not address.isprintable() or any(c.isspace() for c in address):
+            raise HTTPException(422, "Invalid destination address format.")
+        if memo is not None:
+            if not asset["isExtraIdSupported"]:
+                raise HTTPException(422, "This asset does not support a memo.")
+            network = asset["network"]
+            if network == "xrp":
+                valid = re.fullmatch(r"[0-9]{1,10}", memo) and int(memo) <= 2**32 - 1
+            elif network == "xlm":
+                valid = bool(memo.strip()) and memo.isprintable() and len(memo.encode()) <= 28
+                if valid and re.fullmatch(r"[0-9]+", memo):
+                    valid = int(memo) <= 2**64 - 1
+            else:
+                raise HTTPException(422, "Memo validation is unavailable for this network.")
+            if not valid:
+                raise HTTPException(422, "Memo format is invalid for this network.")
+        data = self.read("/v2/validate/address", {
+            "currency": asset["ticker"], "network": asset["network"], "address": address,
+        })
+        if type(data.get("result")) is not bool or not (data.get("isActivated") is None
+                                                       or type(data["isActivated"]) is bool):
+            raise HTTPException(502, "Invalid ChangeNOW address validation result.")
+        return {"valid": data["result"] and data.get("isActivated") is not False,
+                "activated": data.get("isActivated"), "memo_checked": memo is not None}
 
-    # ========================================================
-    # VALIDATE STATUS TRANSITION
-    # ========================================================
+    def create_exchange(self, payload: dict) -> dict:
+        return self.client.create_exchange(payload)
 
-    def is_valid_status_transition(
-        self,
-        current_status: str | None,
-        new_status: str | None,
-    ) -> bool:
-        """
-        Prevent exchange statuses from moving backwards.
+    def get_exchange_status(self, transaction_id: str) -> dict:
+        return self.client.get_exchange_status(transaction_id)
 
-        Normal flow:
+    def normalize_status(self, status: str | None) -> str:
+        return status.strip().lower() if status else "unknown"
 
-            waiting
-                ↓
-            confirming
-                ↓
-            exchanging
-                ↓
-            sending
-                ↓
-            finished
-
-        Terminal states cannot be changed again.
-        """
-
-        if not new_status:
+    def is_valid_status_transition(self, current_status: str | None, new_status: str | None) -> bool:
+        current, target = self.normalize_status(current_status), self.normalize_status(new_status)
+        if target not in KNOWN_STATES:
             return False
-
-        new_status = self.normalize_status(
-            new_status
-        )
-
-        if not current_status:
+        if current == target:
             return True
-
-        current_status = self.normalize_status(
-            current_status
-        )
-
-        # Same status is always safe.
-        if current_status == new_status:
+        if current in TERMINAL_STATES:
+            return current in {"failed", "expired"} and target == "refunded"
+        if target in REVIEW_STATES or target in TERMINAL_STATES or current in REVIEW_STATES:
             return True
-
-        # These statuses are terminal.
-        terminal_statuses = {
-            "finished",
-            "failed",
-            "refunded",
-            "expired",
-        }
-
-        # Never allow a terminal transaction to move
-        # to another state.
-        if current_status in terminal_statuses:
-            return False
-
-        # Normal ChangeNOW progression.
-        status_order = {
-            "waiting": 0,
-            "confirming": 1,
-            "exchanging": 2,
-            "sending": 3,
-            "finished": 4,
-        }
-
-        # Normal forward transition.
-        if (
-            current_status in status_order
-            and new_status in status_order
-        ):
-            return (
-                status_order[new_status]
-                >= status_order[current_status]
-            )
-
-        # A transaction can move into a failure,
-        # refund, or expiration state.
-        if new_status in {
-            "failed",
-            "refunded",
-            "expired",
-        }:
-            return True
-
-        # Unknown transitions are rejected.
-        return False
+        if current not in PROGRESS:
+            return current in {"unknown", "creation_unknown"}
+        return PROGRESS.index(target) >= PROGRESS.index(current)

@@ -84,6 +84,11 @@ class AdminChangeNowExchangeDetailResponse(BaseModel):
     status: str
     rate_id: str | None = None
 
+    payin_hash: str | None = None
+    payout_hash: str | None = None
+    refund_hash: str | None = None
+    checked_at: datetime | None = None
+
     provider_response: str | None = None
 
     created_at: datetime

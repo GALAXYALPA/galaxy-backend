@@ -5,13 +5,14 @@ import hashlib
 import json
 import secrets
 import asyncio
+import logging
 import os
 import hashlib as _hashlib
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.auth.admin import get_current_admin
 from app.auth.dependencies import get_current_user
 from app.core.config import settings
+from app.core.rate_limits import enforce_websocket_rate_limit
 from app.database.database import SessionLocal, get_db
 from app.models.admin import Admin
 from app.models.user import User
@@ -27,7 +29,11 @@ from app.services.admin_audit import create_admin_audit_log
 
 router = APIRouter(tags=["Customer Support"])
 admin_router = APIRouter(prefix="/admin/support", tags=["Admin Support"])
-ws_router = APIRouter(tags=["Support WebSocket"])
+ws_router = APIRouter(
+    tags=["Support WebSocket"],
+    dependencies=[Depends(enforce_websocket_rate_limit)],
+)
+logger = logging.getLogger(__name__)
 
 WELCOME = "Welcome to ALPA GALAXY Support. Your conversation has been forwarded to our customer support team. A support representative will respond as soon as possible."
 SECURITY = "For your security, never share your password, transaction PIN or OTP with anyone."
@@ -64,8 +70,8 @@ def _insert_message(db: Session, conversation_id: UUID, sender_id: UUID | None, 
                     content: str, client_id: str, message_type: str = "text"):
     mid = uuid4()
     db.execute(text("""INSERT INTO support_messages
-        (id,conversation_id,sender_id,sender_type,message_type,content,client_message_id)
-        VALUES (:id,:cid,:sid,:stype,:mtype,:content,:client)
+        (id,conversation_id,sender_id,sender_type,message_type,content,client_message_id,created_at)
+        VALUES (:id,:cid,:sid,:stype,:mtype,:content,:client,clock_timestamp())
         ON CONFLICT (conversation_id,sender_type,client_message_id) DO NOTHING"""),
         {"id": mid, "cid": conversation_id, "sid": sender_id, "stype": sender_type,
          "mtype": message_type, "content": content, "client": client_id})
@@ -114,15 +120,23 @@ def customer_conversations(user: User = Depends(get_current_user), db: Session =
 
 
 @router.post("/support/conversations", status_code=201)
-async def start_conversation(body: StartConversation, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+async def start_conversation(body: StartConversation, request: Request, response: Response,
+                             user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     prior = db.execute(text("SELECT conversation_id FROM support_idempotency WHERE customer_id=:owner AND idempotency_key=:key"),
                        {"owner": user.id, "key": body.idempotency_key}).scalar_one_or_none()
     if prior:
         row = db.execute(text("SELECT * FROM support_conversations WHERE id=:id"), {"id": prior}).mappings().one()
+        response.status_code = 200
         return _conversation(row)
-    category = db.execute(text("SELECT name FROM support_categories WHERE id=:id AND enabled"), {"id": body.category}).scalar_one_or_none()
-    if not category:
+    category_row = db.execute(text("SELECT id,name FROM support_categories WHERE id=:id AND enabled"),
+                              {"id": body.category}).mappings().one_or_none()
+    if not category_row:
         raise HTTPException(422, "Select an available support category.")
+    # support_conversations.category is a foreign key to support_categories.id.
+    # Keep the stable identifier in the journal row and use the display name only
+    # for human-readable administrative notifications.
+    category_id = category_row["id"]
+    category_name = category_row["name"]
     if body.transaction_reference:
         owned = db.scalar(text("""SELECT 1 FROM transactions t JOIN wallets w ON w.id=t.wallet_id
           WHERE w.user_id=:owner AND t.reference=:ref"""), {"owner": user.id, "ref": body.transaction_reference})
@@ -133,7 +147,7 @@ async def start_conversation(body: StartConversation, request: Request, user: Us
     db.execute(text("""INSERT INTO support_conversations(id,reference,customer_id,category,subject,status,
       priority,transaction_reference,last_message_at) VALUES (:id,:ref,:owner,:category,:subject,'waiting',
       'normal',:transaction,now())"""), {"id": identifier, "ref": reference, "owner": user.id,
-      "category": category, "subject": body.subject.strip(), "transaction": body.transaction_reference})
+      "category": category_id, "subject": body.subject.strip(), "transaction": body.transaction_reference})
     _insert_message(db, identifier, user.id, "customer", body.message.strip(), f"initial:{body.idempotency_key}")
     support_settings = db.execute(text("SELECT welcome_message,security_notice,offline_message FROM support_settings WHERE id=1")).mappings().one()
     online = db.scalar(text("SELECT count(*) FROM support_agent_availability a JOIN admins d ON d.id=a.admin_id WHERE a.available AND d.is_active")) or 0
@@ -148,13 +162,14 @@ async def start_conversation(body: StartConversation, request: Request, user: Us
         db.rollback()
         prior = db.execute(text("SELECT conversation_id FROM support_idempotency WHERE customer_id=:owner AND idempotency_key=:key"), {"owner":user.id,"key":body.idempotency_key}).scalar_one_or_none()
         if not prior: raise HTTPException(409,"Conversation request is being processed. Retry shortly.")
+        response.status_code = 200
         return _conversation(db.execute(text("SELECT * FROM support_conversations WHERE id=:id"),{"id":prior}).mappings().one())
     db.execute(text("""INSERT INTO customer_notifications(user_id,event_key,category,title,message,target_kind,target_id)
       SELECT id,:event,'account','Support request received',:message,'support',:target FROM users WHERE id=:owner
       ON CONFLICT (user_id,event_key) DO NOTHING"""), {"event": f"support:{identifier}:created", "message": f"Your support reference is {reference}.", "target": str(identifier), "owner": user.id})
     db.execute(text("""INSERT INTO admin_support_notifications(event_key,conversation_id,title,message)
       VALUES (:event,:conversation,'New customer support request',:message) ON CONFLICT(event_key) DO NOTHING"""),
-      {"event":f"support:{identifier}:created","conversation":identifier,"message":f"{reference} · {category}: {body.subject.strip()}"})
+      {"event":f"support:{identifier}:created","conversation":identifier,"message":f"{reference} · {category_name}: {body.subject.strip()}"})
     db.commit()
     result = _conversation(db.execute(text("SELECT * FROM support_conversations WHERE id=:id"), {"id": identifier}).mappings().one())
     await publish("queue", {"type": "conversation_created", "conversation": result})
@@ -672,6 +687,7 @@ async def websocket_endpoint(websocket: WebSocket, conversation_id: UUID | None,
     db = SessionLocal()
     realm = None
     owner = None
+    stage = "ticket verification"
     try:
         digest = hashlib.sha256(ticket.encode()).hexdigest()
         row = db.execute(text("""UPDATE support_ws_tickets SET used_at=now() WHERE token_hash=:hash
@@ -679,16 +695,36 @@ async def websocket_endpoint(websocket: WebSocket, conversation_id: UUID | None,
           {"hash":digest,"cid":conversation_id}).mappings().one_or_none()
         if not row:
             await websocket.close(code=4401); return
+        # Persist single-use consumption before authorization/connection setup so
+        # closing the socket cannot roll the ticket back and permit replay.
+        db.commit()
         owner, realm = row["owner_id"], row["realm"]
-        allowed = db.scalar(text("""SELECT CASE WHEN :queue_scope THEN
-          EXISTS(SELECT 1 FROM admins WHERE id=:owner AND role IN ('support_agent','support_supervisor','super_admin') AND is_active)
-          ELSE EXISTS(SELECT 1 FROM support_conversations WHERE id=:id AND
-          ((:realm='customer' AND customer_id=:owner) OR (:realm='admin' AND (assigned_agent_id=:owner OR
-           EXISTS (SELECT 1 FROM admins WHERE id=:owner AND role IN ('support_supervisor','super_admin'))))) END"""),
-           {"id":conversation_id,"realm":realm,"owner":owner,"queue_scope":queue_scope})
+        stage = "conversation authorization"
+        if queue_scope:
+            allowed = db.scalar(text("""SELECT EXISTS(
+                SELECT 1 FROM admins
+                WHERE id=:owner AND is_active
+                  AND role IN ('support_agent','support_supervisor','super_admin')
+            )"""), {"owner": owner})
+        else:
+            allowed = db.scalar(text("""SELECT EXISTS(
+                SELECT 1 FROM support_conversations c
+                WHERE c.id=:id AND (
+                    (:realm='customer' AND c.customer_id=:owner)
+                    OR (:realm='admin' AND (
+                        c.assigned_agent_id=:owner
+                        OR EXISTS (
+                            SELECT 1 FROM admins a
+                            WHERE a.id=:owner AND a.is_active
+                              AND a.role IN ('support_supervisor','super_admin')
+                        )
+                    ))
+                )
+            )"""), {"id": conversation_id, "realm": realm, "owner": owner})
         if not allowed:
             await websocket.close(code=4403); return
         await websocket.accept()
+        stage = "event subscription"
         channel = "alpa:support:queue" if queue_scope else f"alpa:support:{conversation_id}"
         local_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=100)
         seen_event_ids: set[str] = set()
@@ -731,6 +767,7 @@ async def websocket_endpoint(websocket: WebSocket, conversation_id: UUID | None,
             client = None
             pubsub = None
         try:
+            stage = "websocket receive loop"
             while True:
                 data = await websocket.receive_json()
                 if data.get("type") == "ping":
@@ -750,8 +787,13 @@ async def websocket_endpoint(websocket: WebSocket, conversation_id: UUID | None,
                 await client.aclose()
     except WebSocketDisconnect:
         return
-    except Exception:
-        try: await websocket.close(code=1011)
+    except Exception as exc:
+        # Keep provider credentials, connection strings, tickets, and chat text out of logs.
+        sqlstate = getattr(getattr(exc, "orig", None), "pgcode", None)
+        logger.error("Support WebSocket failed during %s (%s; SQLSTATE %s).",
+                     stage, type(exc).__name__, sqlstate or "n/a")
+        reason = f"{type(exc).__name__}:{stage}:{sqlstate or 'n/a'}" if settings.DEBUG else ""
+        try: await websocket.close(code=1011, reason=reason)
         except Exception: pass
     finally:
         db.close()

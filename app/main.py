@@ -7,9 +7,10 @@ from app.api.v1.routes.referrals import router as referral_router
 from app.api.v1.routes.verification_capabilities import router as verification_router
 from app.api.v1.routes.contact import router as contact_router
 from app.api.v1.routes.support import router as support_router, admin_router as support_admin_router, ws_router as support_ws_router
-from fastapi import Depends
+from fastapi import HTTPException
 from app.api.v1.routes.sessions import router as sessions_router
 from app.core.rate_limits import enforce_rate_limit
+from starlette.concurrency import run_in_threadpool
 from app.api.v1.routes.customer_history import router as customer_history_router
 from app.api.v1.routes.notifications import router as notifications_router
 from app.api.v1.routes.accounting_workflows import router as accounting_router
@@ -21,6 +22,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 
 from app.api.v1.routes.admin_paystack import router as admin_paystack_router
 from app.api.v1.routes.admin_paystack_withdrawals import router as admin_paystack_withdrawals_router
@@ -43,7 +45,7 @@ from app.api.v1.routes.admin_audit import router as admin_audit_router
 
 from app.api.v1.routes.pricing import router as pricing_router
 from app.core.config import settings
-from app.core.deployment import cors_origins, lifespan, readiness
+from app.core.deployment import cors_origins, lifespan, readiness, trusted_hosts
 
 
 # =========================================================
@@ -55,7 +57,6 @@ app = FastAPI(
     version=settings.APP_VERSION,
     description="Alpha Galaxy Fintech API",
     lifespan=lifespan,
-    dependencies=[Depends(enforce_rate_limit)],
 )
 
 
@@ -86,6 +87,19 @@ async def response_security(request: Request, call_next):
     return response
 
 
+@app.middleware("http")
+async def distributed_http_rate_limit(request: Request, call_next):
+    try:
+        await run_in_threadpool(enforce_rate_limit, request)
+    except HTTPException as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=exc.headers,
+        )
+    return await call_next(request)
+
+
 @app.exception_handler(RequestValidationError)
 async def redact_sensitive_validation_errors(request: Request, exc: RequestValidationError):
     if request.url.path.startswith((
@@ -109,6 +123,9 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE"],
     allow_headers=["Authorization", "Content-Type", "Idempotency-Key"],
 )
+
+if settings.ALPA_HOSTED_SECURITY or settings.ALPA_DEPLOYMENT_PREVIEW:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=trusted_hosts(settings))
 
 
 # =========================================================

@@ -60,6 +60,9 @@ class Phase2Tests(unittest.TestCase):
 
         cls.session = SessionLocal
         cls.addClassCleanup(engine.dispose)
+        actual_url = make_url(engine.url)
+        if actual_url.host != "127.0.0.1" or not (actual_url.database or "").startswith("phase2_test_"):
+            raise RuntimeError("Refusing to run Phase 2 tests because the active SQLAlchemy engine is not connected to phase2_test_* on loopback.")
         if inspect(engine).get_table_names():
             raise RuntimeError("Phase 2 tests require an empty database.")
 
@@ -2575,6 +2578,7 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
     def test_support_chat_persistence_ownership_assignment_and_idempotency(self):
         from app.models.admin import Admin
         from app.auth.security import hash_password
+        from starlette.websockets import WebSocketDisconnect
 
         _, customer_headers, _ = self.customer("support-customer")
         other_id, other_headers, _ = self.customer("support-other")
@@ -2598,16 +2602,41 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.assertEqual(self.client.get(f"support/conversations/{conversation['id']}", headers=other_headers).status_code, 404)
         ticket = self.client.post("support/websocket-ticket", headers=customer_headers, params={"conversation_id": conversation["id"]})
         self.assertEqual(ticket.status_code, 200, ticket.text)
+        websocket_path = f"/api/v1/support/ws/{conversation['id']}?ticket={ticket.json()['ticket']}"
+        try:
+            with self.client.websocket_connect(websocket_path) as customer_socket:
+                customer_socket.send_json({"type": "ping"})
+                self.assertEqual(customer_socket.receive_json(), {"type": "pong"})
+        except WebSocketDisconnect as exc:
+            self.fail(f"Customer WebSocket handshake failed with code {exc.code} and reason {exc.reason!r}.")
+        with self.assertRaises(WebSocketDisconnect):
+            with self.client.websocket_connect(websocket_path):
+                pass
         with self.session.begin() as db:
             agent = Admin(email="support-agent@example.com", password_hash=hash_password("support-agent-password"), role="support_agent")
             db.add(agent)
-        agent_headers = self.login("support-agent@example.com", "support-agent-password")
+        agent_login = self.client.post("admin/login", json={
+            "email": "support-agent@example.com", "password": "support-agent-password",
+        })
+        self.assertEqual(agent_login.status_code, 200, agent_login.text)
+        agent_headers = {"Authorization": "Bearer " + agent_login.json()["access_token"]}
         self.assertEqual(self.client.get("admin/support/dashboard", headers=agent_headers).status_code, 200)
         accepted = self.client.post(f"admin/support/conversations/{conversation['id']}/accept", headers=agent_headers)
         self.assertEqual(accepted.status_code, 200, accepted.text)
-        sent = self.client.post(f"admin/support/conversations/{conversation['id']}/messages", headers=agent_headers, json={
-            "content": "We are checking this for you.", "client_message_id": "agent-message-0000000001",
-        })
+        live_ticket = self.client.post("support/websocket-ticket", headers=customer_headers,
+                                       params={"conversation_id": conversation["id"]})
+        self.assertEqual(live_ticket.status_code, 200, live_ticket.text)
+        live_path = f"/api/v1/support/ws/{conversation['id']}?ticket={live_ticket.json()['ticket']}"
+        with self.client.websocket_connect(live_path) as customer_socket:
+            customer_socket.send_json({"type": "ping"})
+            self.assertEqual(customer_socket.receive_json(), {"type": "pong"})
+            sent = self.client.post(f"admin/support/conversations/{conversation['id']}/messages", headers=agent_headers, json={
+                "content": "We are checking this for you.", "client_message_id": "agent-message-0000000001",
+            })
+            self.assertEqual(sent.status_code, 200, sent.text)
+            event = customer_socket.receive_json()
+            self.assertEqual(event["type"], "message")
+            self.assertEqual(event["message"]["content"], "We are checking this for you.")
         self.assertEqual(sent.status_code, 200, sent.text)
         self.assertEqual(self.client.get(f"support/conversations/{conversation['id']}/messages", headers=customer_headers).json()[-1]["content"], "We are checking this for you.")
         self.assertEqual(self.client.post(f"admin/support/conversations/{conversation['id']}/accept", headers=self.admin_headers).status_code, 409)

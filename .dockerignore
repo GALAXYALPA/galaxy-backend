@@ -5,6 +5,8 @@ __pycache__/
 
 # Virtual environments
 .venv/
+.venv*/
+**/.venv*/
 venv/
 env/
 ENV/
@@ -46,6 +48,7 @@ Thumbs.db
 .phase6-postgres/
 
 .phase*-postgres/
+phase*-postgres/
 **/._*
 .DS_Store
 .venv/

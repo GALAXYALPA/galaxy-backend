@@ -1,4 +1,5 @@
 import httpx
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -116,16 +117,27 @@ def get_data_plans(
         if not terms.active or cost is None or not terms.minimum_kobo <= cost <= terms.maximum_kobo:
             continue
         _, total = terms.calculate(cost)
+        promotion_live = bool(
+            terms.promotion_active and terms.promotion_starts_at and terms.promotion_expires_at
+            and terms.promotion_starts_at <= datetime.now(timezone.utc)
+            < terms.promotion_expires_at
+        )
         data.append({
             **{key: plan[key] for key in (
                 "id", "network", "network_name", "plantype", "size", "plan_volume", "validity",
             ) if key in plan},
             "product": row.product,
             "price_version": row.version,
+            "face_value_kobo": terms.minimum_kobo,
             "currency": "NGN",
             "total_kobo": total,
             "amount": f"{total // 100}.{total % 100:02d}",
             "plan_disabled": False,
+            "featured": terms.featured and promotion_live,
+            "promotion_active": promotion_live,
+            "promotion_price_kobo": terms.promotion_price_kobo if promotion_live else None,
+            "promotion_starts_at": terms.promotion_starts_at,
+            "promotion_expires_at": terms.promotion_expires_at,
         })
     return {"success": True, "data": data}
 
@@ -141,10 +153,10 @@ def get_cable_plans(
 ):
     try:
         return service.get_cable_plans()
-    except RuntimeError as exc:
+    except (RuntimeError, httpx.HTTPError, ValueError) as exc:
         raise HTTPException(
             status_code=502,
-            detail=str(exc),
+            detail="Cable plans are currently unavailable.",
         ) from exc
 
 

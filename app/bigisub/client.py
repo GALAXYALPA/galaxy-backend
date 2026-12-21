@@ -1,12 +1,14 @@
 import httpx
+from urllib.parse import urlsplit
 
 from app.core.config import settings
 
 
 class BigisubClient:
-    def __init__(self):
+    def __init__(self, transport: httpx.BaseTransport | None = None):
         self.base_url = settings.BIGISUB_BASE_URL.rstrip("/")
         self.api_key = settings.BIGISUB_API_KEY
+        self.transport = transport
 
     # ============================================================
     # HEADERS
@@ -24,7 +26,34 @@ class BigisubClient:
     # ============================================================
 
     def _url(self, path: str) -> str:
+        origin = urlsplit(self.base_url)
+        if (origin.scheme != "https" or origin.hostname != "api.bigisub.ng"
+                or origin.port is not None or origin.path or origin.query or origin.fragment
+                or origin.username is not None or origin.password is not None):
+            raise RuntimeError("Invalid BigiSub API origin")
         return f"{self.base_url}{path}"
+
+    def _get_catalogue(self, path: str) -> dict:
+        """Retry safe catalogue GETs once on transport or provider-server failure."""
+        if not self.api_key:
+            raise RuntimeError("BigiSub catalogue access is not configured")
+        for attempt in range(2):
+            try:
+                with httpx.Client(
+                    http2=False,
+                    follow_redirects=False,
+                    trust_env=False,
+                    timeout=httpx.Timeout(10.0, connect=3.0),
+                    transport=self.transport,
+                ) as client:
+                    response = client.get(self._url(path), headers=self._headers())
+                    if response.status_code >= 500 and attempt == 0:
+                        continue
+                    return self._handle_response(response)
+            except httpx.TransportError as exc:
+                if attempt:
+                    raise RuntimeError("BigiSub catalogue request timed out or failed") from exc
+        raise RuntimeError("BigiSub catalogue request failed")
 
     # ============================================================
     # RESPONSE HANDLER
@@ -120,34 +149,14 @@ class BigisubClient:
     # ============================================================
 
     def get_data_plans(self) -> dict:
-        with httpx.Client(
-            http2=False,
-            follow_redirects=False,
-            timeout=30.0,
-        ) as client:
-            response = client.get(
-                self._url("/api/v2/vtu/data/plans/"),
-                headers=self._headers(),
-            )
-
-        return self._handle_response(response)
+        return self._get_catalogue("/api/v2/vtu/data/plans/")
 
     # ============================================================
     # CABLE TV PLANS
     # ============================================================
 
     def get_cable_plans(self) -> dict:
-        with httpx.Client(
-            http2=False,
-            follow_redirects=False,
-            timeout=30.0,
-        ) as client:
-            response = client.get(
-                self._url("/api/v2/vtu/cable/plans/"),
-                headers=self._headers(),
-            )
-
-        return self._handle_response(response)
+        return self._get_catalogue("/api/v2/vtu/cable/plans/")
 
     # ============================================================
     # RECHARGE PIN PLANS

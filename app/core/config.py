@@ -83,12 +83,22 @@ class Settings(BaseSettings):
     CHANGENOW_WEBHOOK_SECRET: str = ""
 
     # Bigisub
-    BIGISUB_BASE_URL: str = ""
+    BIGISUB_BASE_URL: str = "https://api.bigisub.ng"
     BIGISUB_API_KEY: str = ""
     BIGISUB_PURCHASES_ENABLED: bool = False
     BIGISUB_VERIFIED_SERVICES: str = ""
     BIGISUB_MERCHANT_PIN: SecretStr = SecretStr("")
     BIGISUB_VOUCHER_KEY: SecretStr = SecretStr("")
+
+    @field_validator("BIGISUB_BASE_URL", mode="before")
+    @classmethod
+    def normalize_bigisub_api_origin(cls, value: str) -> str:
+        value = (value or "").strip().rstrip("/")
+        # Legacy configuration pointed at the customer website. The provider
+        # documents its v2 API on this dedicated origin.
+        if value == "https://bigisub.ng":
+            return "https://api.bigisub.ng"
+        return value
 
     # Other crypto provider
     CRYPTO_API_BASE_URL: str = ""

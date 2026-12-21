@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
@@ -32,6 +33,11 @@ class PriceTerms(BaseModel):
     minimum_kobo: Money
     maximum_kobo: Money
     utility: UtilityProduct | None = None
+    featured: bool = False
+    promotion_active: bool = False
+    promotion_price_kobo: Money | None = None
+    promotion_starts_at: datetime | None = None
+    promotion_expires_at: datetime | None = None
 
     @model_validator(mode="after")
     def validate_terms(self):
@@ -41,6 +47,22 @@ class PriceTerms(BaseModel):
             raise ValueError("Fixed costs and prices must be positive.")
         if self.selling_price_kobo is not None and (self.fixed_markup_kobo or self.markup_bps):
             raise ValueError("Set either an explicit selling price or a markup.")
+        if self.promotion_active:
+            if (self.promotion_price_kobo is None or self.promotion_starts_at is None
+                    or self.promotion_expires_at is None):
+                raise ValueError("An active promotion needs price, start, and expiry values.")
+            start = self.promotion_starts_at
+            expiry = self.promotion_expires_at
+            if start.tzinfo is None or expiry.tzinfo is None or start >= expiry:
+                raise ValueError("Promotion dates must include a timezone and start before expiry.")
+            cost = self.provider_cost_kobo or (
+                self.minimum_kobo + (self.utility.provider_fee_kobo if self.utility else 0)
+            )
+            normal = self.selling_price_kobo
+            if normal is None:
+                normal = cost + self.fixed_markup_kobo + (cost * self.markup_bps + 5_000) // 10_000
+            if self.promotion_price_kobo < cost or self.promotion_price_kobo > normal:
+                raise ValueError("Promotional price must remain between provider cost and regular selling price.")
         if self.utility is not None:
             if self.utility.service == "cable" and self.minimum_kobo != self.maximum_kobo:
                 raise ValueError("Configure each cable plan with its fixed provider package amount.")
@@ -65,6 +87,10 @@ class PriceTerms(BaseModel):
         if selling is None:
             markup = (cost * self.markup_bps + 5_000) // 10_000
             selling = cost + self.fixed_markup_kobo + markup
+        if (self.promotion_active and self.promotion_price_kobo is not None
+                and self.promotion_starts_at is not None and self.promotion_expires_at is not None
+                and self.promotion_starts_at <= datetime.now(timezone.utc) < self.promotion_expires_at):
+            selling = self.promotion_price_kobo
         return selling, selling + self.fee_kobo
 
 
@@ -114,7 +140,7 @@ def publish_price(
         raise HTTPException(409, "Pricing changed. Reload the latest version.")
     row = ProductPriceVersion(
         product=product, version=current_version + 1,
-        terms=payload.model_dump(exclude={"previous_version"}),
+        terms=payload.model_dump(exclude={"previous_version"}, mode="json"),
     )
     db.add(row)
     try:

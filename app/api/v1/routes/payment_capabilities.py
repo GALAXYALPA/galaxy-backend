@@ -28,6 +28,76 @@ def paystack_capabilities():
                          re.fullmatch(r"[a-z0-9-]{1,80}", settings.PAYSTACK_DVA_BANK_SLUG))
 
 
+def paystack_unavailable_reason():
+    from app.core.deployment import hosted_provider_unavailability
+
+    recorded = hosted_provider_unavailability()
+    if "paystack" in recorded:
+        return recorded["paystack"]
+    if "paystack_live" in recorded:
+        return recorded["paystack_live"]
+    if "paystack_dedicated_accounts" in recorded:
+        return recorded["paystack_dedicated_accounts"]
+    if "paystack_withdrawals" in recorded:
+        return recorded["paystack_withdrawals"]
+    if settings.PAYSTACK_BASE_URL.rstrip("/") != "https://api.paystack.co":
+        return "provider_configuration_invalid"
+    key = settings.PAYSTACK_SECRET_KEY.get_secret_value()
+    if not key.startswith(("sk_test_", "sk_live_")):
+        return "provider_credentials_unavailable"
+    if not settings.PAYSTACK_ENABLED:
+        return "provider_disabled_by_configuration"
+    if key.startswith("sk_live_") and not settings.PAYSTACK_LIVE_ENABLED:
+        return "live_operations_disabled"
+    return "provider_unavailable"
+
+
+def safe_provider_status():
+    """Return configuration facts only. This deliberately makes no provider calls."""
+    from app.core.deployment import hosted_provider_unavailability
+
+    secret = settings.PAYSTACK_SECRET_KEY.get_secret_value()
+    public = settings.PAYSTACK_PUBLIC_KEY
+    webhook = settings.PAYSTACK_WEBHOOK_SECRET.get_secret_value()
+    key_mode = "live" if secret.startswith("sk_live_") else "test" if secret.startswith("sk_test_") else None
+    try:
+        current = enabled()
+        paystack_enabled = settings.PAYSTACK_BASE_URL.rstrip("/") == "https://api.paystack.co"
+    except HTTPException:
+        current, paystack_enabled = None, False
+    bank_slug_valid = bool(re.fullmatch(r"[a-z0-9-]{1,80}", settings.PAYSTACK_DVA_BANK_SLUG))
+    return {
+        "paystack": {
+            "mode": key_mode,
+            "enabled": bool(paystack_enabled and current is not None),
+            "credential_configured": bool(secret),
+            "credential_valid_format": key_mode is not None,
+            "public_key_configured": bool(public),
+            "webhook_verification_configured": bool(webhook) or bool(secret),
+            "availability_reason": paystack_unavailable_reason(),
+            "merchant_verification": "not_confirmed",
+            "api_connectivity": "not_probed",
+            "dedicated_account_flag_enabled": bool(settings.PAYSTACK_DVA_ENABLED),
+            "provider_slug_configured": bank_slug_valid,
+            "dedicated_account_availability": "not_confirmed",
+            "withdrawals_enabled": bool(current == "live" and settings.PAYSTACK_WITHDRAWALS_ENABLED),
+        },
+        "topify": {
+            "mode": "test" if settings.TOPIFY_SECRET_KEY.get_secret_value().startswith("sk_test_") else
+                    "live" if settings.TOPIFY_SECRET_KEY.get_secret_value().startswith("sk_live_") else None,
+            "enabled": False,
+            "credential_configured": bool(settings.TOPIFY_SECRET_KEY.get_secret_value()),
+            "webhook_verification_configured": bool(settings.TOPIFY_WEBHOOK_SECRET.get_secret_value()),
+            "merchant_verification": "not_confirmed",
+            "settlement_verification": "required",
+            "api_connectivity": "not_probed",
+            "dedicated_account_availability": "not_confirmed",
+            "availability_reason": "merchant_settlement_verification_required",
+        },
+        "other_provider_availability": hosted_provider_unavailability(),
+    }
+
+
 @router.get("/payments/capabilities")
 @router.get("/payments/deposit-methods")
 def capabilities(response: Response, user=Depends(get_current_user), db: Session = Depends(get_db)):
@@ -38,7 +108,7 @@ def capabilities(response: Response, user=Depends(get_current_user), db: Session
         "ngn_eligible": eligible,
         "paystack": {"mode": current, "checkout": bool(current and eligible), "dedicated": dedicated and eligible,
                      "minimum_kobo": settings.PAYSTACK_MIN_KOBO, "maximum_kobo": settings.PAYSTACK_MAX_KOBO,
-                     "reason": "provider_unavailable" if current is None else "ngn_verification_required" if not eligible else None},
+                     "reason": paystack_unavailable_reason() if current is None else "ngn_verification_required" if not eligible else None},
         "topify": {"dedicated": False, "reason": "merchant_settlement_verification_required"},
     }
 
@@ -62,6 +132,27 @@ def provider_admin(admin=Depends(require_super_admin)):
     return {"paystack": {"mode": current, "checkout": current is not None, "dedicated": dedicated,
                          "withdrawals": current == "live" and settings.PAYSTACK_WITHDRAWALS_ENABLED},
             "topify": {"dedicated": False, "reason": "merchant_settlement_verification_required"}}
+
+
+@router.get("/admin/payments/status")
+def provider_status(admin=Depends(require_super_admin), db: Session = Depends(get_db)):
+    """Safe operator view. No credentials or network probes are returned or performed."""
+    from sqlalchemy import text
+
+    status = safe_provider_status()
+    status["paystack"]["provisioning"] = dict(db.execute(text("""
+        SELECT count(*) FILTER (WHERE status IN ('queued','pending')) AS pending,
+               count(*) FILTER (WHERE status IN ('failed','review_required','ineligible')) AS failed
+        FROM paystack_account_jobs
+    """)).mappings().one())
+    status["paystack"]["deposits"] = dict(db.execute(text("""
+        SELECT count(*) FILTER (WHERE status IN ('pending','held')) AS pending,
+               count(*) FILTER (WHERE status IN ('failed','reversed')) AS failed
+        FROM paystack_deposits
+    """)).mappings().one())
+    status["topify"]["quarantined_events"] = db.scalar(text("SELECT count(*) FROM topify_events"))
+    status["topify"]["last_signed_event_at"] = db.scalar(text("SELECT max(received_at) FROM topify_events"))
+    return status
 
 
 @router.post("/payments/deposit-accounts/provision", status_code=202)

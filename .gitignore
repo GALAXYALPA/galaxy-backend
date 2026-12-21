@@ -40,4 +40,14 @@ Thumbs.db
 .phase*-postgres/
 **/._*
 .DS_Store
+# Local Python 3.12 environments and PostgreSQL test clusters/backups
+.venv312/
+phase2_test_*/
+phase*_test_*/
+pgdata/
+postgres-data/
+*.dump
+*.backup
+*.bak
+*.sql
 *.log

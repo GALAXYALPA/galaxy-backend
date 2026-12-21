@@ -49,9 +49,14 @@ Thumbs.db
 
 .phase*-postgres/
 phase*-postgres/
+phase2_test_*/
+phase*_test_*/
+pgdata/
+postgres-data/
 **/._*
 .DS_Store
 .venv/
+.venv312/
 venv/
 env/
 ENV/
@@ -60,6 +65,10 @@ ENV/
 !.env.example
 *.sqlite
 *.sqlite3
+*.dump
+*.backup
+*.bak
+*.sql
 *.log
 __pycache__/
 *.py[cod]

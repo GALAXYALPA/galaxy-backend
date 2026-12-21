@@ -18,6 +18,12 @@ from app.core.config import Settings
 
 _LOCAL_HOSTS = ["localhost", "127.0.0.1", "testserver"]
 _HOST_LABEL = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$")
+_HOSTED_PROVIDER_UNAVAILABLE: dict[str, str] = {}
+
+
+def hosted_provider_unavailability() -> dict[str, str]:
+    """Return safe availability reasons recorded during hosted startup."""
+    return dict(_HOSTED_PROVIDER_UNAVAILABLE)
 
 
 def cors_origins(config: Settings) -> list[str]:
@@ -107,6 +113,80 @@ def _present(value) -> bool:
     return bool(value)
 
 
+def _disable_optional_provider_capabilities(config: Settings) -> dict[str, str]:
+    """Fail closed per provider without making an optional integration an API outage.
+
+    Hosted credentials are never inferred from test credentials. A test-mode
+    Paystack key is intentionally unavailable in hosted deployments so its
+    sandbox transactions cannot credit a hosted spendable wallet.
+    """
+    unavailable: dict[str, str] = {}
+
+    if config.PAYSTACK_ENABLED:
+        key = config.PAYSTACK_SECRET_KEY.get_secret_value()
+        if (config.PAYSTACK_BASE_URL.rstrip("/") != "https://api.paystack.co"
+                or not key.startswith("sk_live_") or not config.PAYSTACK_LIVE_ENABLED):
+            unavailable["paystack"] = "hosted_live_credentials_required"
+            config.PAYSTACK_ENABLED = False
+            config.PAYSTACK_LIVE_ENABLED = False
+            config.PAYSTACK_DVA_ENABLED = False
+            config.PAYSTACK_WITHDRAWALS_ENABLED = False
+
+    if config.PAYSTACK_LIVE_ENABLED and (
+        not config.PAYSTACK_ENABLED
+        or not config.PAYSTACK_SECRET_KEY.get_secret_value().startswith("sk_live_")
+    ):
+        unavailable["paystack_live"] = "live_credentials_not_verified"
+        config.PAYSTACK_LIVE_ENABLED = False
+        config.PAYSTACK_WITHDRAWALS_ENABLED = False
+
+    if config.PAYSTACK_DVA_ENABLED and (
+        not config.PAYSTACK_ENABLED
+        or not re.fullmatch(r"[a-z0-9-]{1,80}", config.PAYSTACK_DVA_BANK_SLUG)
+    ):
+        unavailable["paystack_dedicated_accounts"] = "dedicated_account_bank_not_configured"
+        config.PAYSTACK_DVA_ENABLED = False
+
+    if config.PAYSTACK_WITHDRAWALS_ENABLED and (
+        not config.PAYSTACK_LIVE_ENABLED or any(value is None for value in (
+            config.PAYSTACK_WITHDRAWAL_MIN_KOBO,
+            config.PAYSTACK_WITHDRAWAL_MAX_KOBO,
+            config.PAYSTACK_WITHDRAWAL_DAILY_KOBO,
+            config.PAYSTACK_WITHDRAWAL_FEE_KOBO,
+        ))
+    ):
+        unavailable["paystack_withdrawals"] = "withdrawal_limits_or_fees_not_configured"
+        config.PAYSTACK_WITHDRAWALS_ENABLED = False
+
+    if config.BIGISUB_PURCHASES_ENABLED and (
+        not _https_provider_url(config.BIGISUB_BASE_URL, {"api.bigisub.ng"})
+        or not _present(config.BIGISUB_API_KEY)
+        or not _present(config.BIGISUB_MERCHANT_PIN)
+        or not config.BIGISUB_VERIFIED_SERVICES.strip()
+    ):
+        unavailable["bigisub"] = "provider_configuration_unverified"
+        config.BIGISUB_PURCHASES_ENABLED = False
+
+    if config.CHANGENOW_LIVE_ENABLED and (
+        config.CHANGENOW_BASE_URL.rstrip("/") != "https://api.changenow.io"
+        or not _present(config.CHANGENOW_API_KEY)
+        or not _present(config.CHANGENOW_WEBHOOK_SECRET)
+    ):
+        unavailable["changenow"] = "provider_configuration_unverified"
+        config.CHANGENOW_LIVE_ENABLED = False
+
+    if config.MONNIFY_WITHDRAWALS_ENABLED and (
+        not _https_provider_url(config.MONNIFY_BASE_URL, {"api.monnify.com"})
+        or not _present(config.MONNIFY_API_KEY)
+        or not _present(config.MONNIFY_SECRET_KEY)
+        or not _present(config.MONNIFY_CONTRACT_CODE)
+    ):
+        unavailable["monnify_withdrawals"] = "provider_configuration_unverified"
+        config.MONNIFY_WITHDRAWALS_ENABLED = False
+
+    return unavailable
+
+
 def _validate_authorized_provider_config(config: Settings) -> None:
     """Validate explicitly enabled production providers without activating any of them."""
     if config.LEGACY_OPENING_FIXTURE_ENABLED:
@@ -181,8 +261,10 @@ def validate_hosted(config: Settings) -> None:
     _validate_signing_and_network(config)
     if not _private_or_verified_postgres(config.DATABASE_URL):
         raise RuntimeError("Hosted startup requires private PostgreSQL or verified TLS.")
-    if config.CHANGENOW_BASE_URL.rstrip("/") != "https://api.changenow.io":
-        raise RuntimeError("Invalid hosted ChangeNOW origin.")
+    # Optional integrations fail closed independently. Core hosted security,
+    # unsigned-webhook and legacy-fixture checks below remain fatal.
+    _HOSTED_PROVIDER_UNAVAILABLE.clear()
+    _HOSTED_PROVIDER_UNAVAILABLE.update(_disable_optional_provider_capabilities(config))
     _validate_authorized_provider_config(config)
 
 

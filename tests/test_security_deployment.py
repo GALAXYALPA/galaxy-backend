@@ -89,12 +89,16 @@ class HostedDeploymentSecurityTests(unittest.TestCase):
 
         paystack_test = secure_hosted_settings(PAYSTACK_ENABLED=True, PAYSTACK_SECRET_KEY="sk_test_synthetic")
         validate_hosted(paystack_test)
-        with self.assertRaisesRegex(RuntimeError, "Paystack configuration is invalid"):
-            validate_hosted(secure_hosted_settings(PAYSTACK_ENABLED=True))
-        with self.assertRaisesRegex(RuntimeError, "separately enabled live Paystack"):
-            validate_hosted(secure_hosted_settings(PAYSTACK_WITHDRAWALS_ENABLED=True))
-        with self.assertRaisesRegex(RuntimeError, "authenticated credentials"):
-            validate_hosted(secure_hosted_settings(CHANGENOW_LIVE_ENABLED=True))
+        self.assertFalse(paystack_test.PAYSTACK_ENABLED)
+        paystack_invalid = secure_hosted_settings(PAYSTACK_ENABLED=True)
+        validate_hosted(paystack_invalid)
+        self.assertFalse(paystack_invalid.PAYSTACK_ENABLED)
+        withdrawal_invalid = secure_hosted_settings(PAYSTACK_WITHDRAWALS_ENABLED=True)
+        validate_hosted(withdrawal_invalid)
+        self.assertFalse(withdrawal_invalid.PAYSTACK_WITHDRAWALS_ENABLED)
+        changenow_invalid = secure_hosted_settings(CHANGENOW_LIVE_ENABLED=True)
+        validate_hosted(changenow_invalid)
+        self.assertFalse(changenow_invalid.CHANGENOW_LIVE_ENABLED)
         with self.assertRaisesRegex(RuntimeError, "unsigned ChangeNOW"):
             validate_hosted(secure_hosted_settings(CHANGENOW_WEBHOOK_ALLOW_UNSIGNED=True))
 

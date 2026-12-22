@@ -62,6 +62,25 @@ class BigisubCatalogueTests(unittest.TestCase):
         self.assertTrue(result["success"])
         self.assertEqual(calls, 2)
 
+    def test_data_catalogue_network_filter_uses_documented_provider_parameter(self):
+        from app.bigisub.client import BigisubClient
+        from app.core.config import settings
+
+        seen = []
+
+        def handler(request):
+            seen.append(request)
+            return httpx.Response(200, json={"success": True, "data": []})
+
+        with patch.object(settings, "BIGISUB_BASE_URL", "https://api.bigisub.ng"), \
+             patch.object(settings, "BIGISUB_API_KEY", "synthetic-read-token"):
+            BigisubClient(httpx.MockTransport(handler)).get_data_plans(network=4)
+            with self.assertRaisesRegex(ValueError, "Unsupported BigiSub mobile network"):
+                BigisubClient(httpx.MockTransport(handler)).get_data_plans(network=5)
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(str(seen[0].url), "https://api.bigisub.ng/api/v2/vtu/data/plans/?network=4")
+
     def test_data_promotion_uses_only_current_server_terms(self):
         from app.api.v1.routes.pricing import PriceTerms
 

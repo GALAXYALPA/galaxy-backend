@@ -1912,8 +1912,15 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
 
         product = "bigisub.airtime.fixture"
         pricing = "admin/pricing/" + product
-        terms = {"previous_version": 0, "active": True, "provider_cost_kobo": 700,
-                 "selling_price_kobo": 1000, "fee_kobo": 100, "minimum_kobo": 500, "maximum_kobo": 2000}
+        # The current pricing contract treats airtime as a variable-amount
+        # service unless the fixture explicitly fixes its face-value range.
+        # Keep this synthetic product fixed at the amount used by the test so
+        # its explicit supplier and selling prices remain valid.
+        from app.bigisub.catalogue import UtilityProduct
+        terms = {"previous_version": 0, "active": True, "utility": UtilityProduct(
+            service="airtime", network=1, label="Fixture airtime",
+        ).model_dump(), "provider_cost_kobo": 700, "selling_price_kobo": 1000,
+                 "fee_kobo": 100, "minimum_kobo": 1000, "maximum_kobo": 1000}
         self.assertEqual(self.client.post(pricing, headers=self.admin_headers, json=terms).status_code, 201)
 
         def quote(recipient):

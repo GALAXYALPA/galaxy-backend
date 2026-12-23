@@ -51,6 +51,9 @@ class BigisubService:
 
     def get_betting_billers(self) -> dict:
         return self.client.get_betting_billers()
+
+    def get_electricity_providers(self) -> dict:
+        return self.client.get_electricity_providers()
     def purchase_electricity(
     self,
     disco: str,

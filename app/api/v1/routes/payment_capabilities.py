@@ -66,6 +66,16 @@ def safe_provider_status():
     except HTTPException:
         current, paystack_enabled = None, False
     bank_slug_valid = bool(re.fullmatch(r"[a-z0-9-]{1,80}", settings.PAYSTACK_DVA_BANK_SLUG))
+    topify_key = settings.TOPIFY_SECRET_KEY.get_secret_value()
+    topify_webhook = settings.TOPIFY_WEBHOOK_SECRET.get_secret_value()
+    if not settings.TOPIFY_SANDBOX_ENABLED:
+        topify_reason = "sandbox_disabled"
+    elif not topify_key.startswith("sk_test_") or not topify_webhook:
+        topify_reason = "sandbox_credentials_unavailable"
+    elif not getattr(settings, "TOPIFY_BUSINESS_ID", "").strip():
+        topify_reason = "approved_business_id_required"
+    else:
+        topify_reason = "merchant_entitlement_and_settlement_not_confirmed"
     return {
         "paystack": {
             "mode": key_mode,
@@ -83,16 +93,17 @@ def safe_provider_status():
             "withdrawals_enabled": bool(current == "live" and settings.PAYSTACK_WITHDRAWALS_ENABLED),
         },
         "topify": {
-            "mode": "test" if settings.TOPIFY_SECRET_KEY.get_secret_value().startswith("sk_test_") else
-                    "live" if settings.TOPIFY_SECRET_KEY.get_secret_value().startswith("sk_live_") else None,
+            "mode": "test" if topify_key.startswith("sk_test_") else
+                    "live" if topify_key.startswith("sk_live_") else None,
             "enabled": False,
-            "credential_configured": bool(settings.TOPIFY_SECRET_KEY.get_secret_value()),
-            "webhook_verification_configured": bool(settings.TOPIFY_WEBHOOK_SECRET.get_secret_value()),
+            "credential_configured": bool(topify_key),
+            "webhook_verification_configured": bool(topify_webhook),
             "merchant_verification": "not_confirmed",
             "settlement_verification": "required",
             "api_connectivity": "not_probed",
             "dedicated_account_availability": "not_confirmed",
-            "availability_reason": "merchant_settlement_verification_required",
+            "business_id_configured": bool(getattr(settings, "TOPIFY_BUSINESS_ID", "").strip()),
+            "availability_reason": topify_reason,
         },
         "other_provider_availability": hosted_provider_unavailability(),
     }
@@ -108,8 +119,13 @@ def capabilities(response: Response, user=Depends(get_current_user), db: Session
         "ngn_eligible": eligible,
         "paystack": {"mode": current, "checkout": bool(current and eligible), "dedicated": dedicated and eligible,
                      "minimum_kobo": settings.PAYSTACK_MIN_KOBO, "maximum_kobo": settings.PAYSTACK_MAX_KOBO,
-                     "reason": paystack_unavailable_reason() if current is None else "ngn_verification_required" if not eligible else None},
-        "topify": {"dedicated": False, "reason": "merchant_settlement_verification_required"},
+                     "reason": paystack_unavailable_reason() if current is None else "ngn_verification_required" if not eligible else None,
+                     "dedicated_reason": (paystack_unavailable_reason() if current is None else
+                                          "ngn_verification_required" if not eligible else
+                                          "dedicated_accounts_disabled" if not settings.PAYSTACK_DVA_ENABLED else
+                                          "dedicated_account_bank_not_configured" if not dedicated else
+                                          "merchant_entitlement_not_confirmed")},
+        "topify": {"dedicated": False, "reason": safe_provider_status()["topify"]["availability_reason"]},
     }
 
 
@@ -131,7 +147,8 @@ def provider_admin(admin=Depends(require_super_admin)):
     current, dedicated = paystack_capabilities()
     return {"paystack": {"mode": current, "checkout": current is not None, "dedicated": dedicated,
                          "withdrawals": current == "live" and settings.PAYSTACK_WITHDRAWALS_ENABLED},
-            "topify": {"dedicated": False, "reason": "merchant_settlement_verification_required"}}
+            "topify": {"dedicated": False,
+                       "reason": safe_provider_status()["topify"]["availability_reason"]}}
 
 
 @router.get("/admin/payments/status")

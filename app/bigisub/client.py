@@ -5,9 +5,11 @@ from app.core.config import settings
 
 
 class BigisubClient:
-    def __init__(self, transport: httpx.BaseTransport | None = None):
+    def __init__(self, transport: httpx.BaseTransport | None = None, *, api_key_override: str | None = None):
         self.base_url = settings.BIGISUB_BASE_URL.rstrip("/")
-        self.api_key = settings.BIGISUB_API_KEY
+        # Explicit override supports the local read-only inspection script. It is
+        # never read from command arguments or logged and does not change defaults.
+        self.api_key = settings.BIGISUB_API_KEY if api_key_override is None else api_key_override
         self.transport = transport
 
     # ============================================================
@@ -33,7 +35,7 @@ class BigisubClient:
             raise RuntimeError("Invalid BigiSub API origin")
         return f"{self.base_url}{path}"
 
-    def _get_catalogue(self, path: str) -> dict:
+    def _get_catalogue(self, path: str, *, params: dict[str, str | int] | None = None) -> dict:
         """Retry safe catalogue GETs once on transport or provider-server failure."""
         if not self.api_key:
             raise RuntimeError("BigiSub catalogue access is not configured")
@@ -46,7 +48,7 @@ class BigisubClient:
                     timeout=httpx.Timeout(10.0, connect=3.0),
                     transport=self.transport,
                 ) as client:
-                    response = client.get(self._url(path), headers=self._headers())
+                    response = client.get(self._url(path), headers=self._headers(), params=params)
                     if response.status_code >= 500 and attempt == 0:
                         continue
                     return self._handle_response(response)
@@ -148,8 +150,17 @@ class BigisubClient:
     # DATA PLANS
     # ============================================================
 
-    def get_data_plans(self) -> dict:
-        return self._get_catalogue("/api/v2/vtu/data/plans/")
+    def get_data_plans(self, *, network: int | None = None, plantype: str | None = None) -> dict:
+        params: dict[str, str | int] = {}
+        if network is not None:
+            if type(network) is not int or network not in {1, 2, 3, 4}:
+                raise ValueError("Unsupported BigiSub mobile network identifier.")
+            params["network"] = network
+        if plantype is not None:
+            if not plantype.strip() or len(plantype) > 40:
+                raise ValueError("Invalid BigiSub data plan type.")
+            params["plantype"] = plantype.strip()
+        return self._get_catalogue("/api/v2/vtu/data/plans/", params=params or None)
 
     # ============================================================
     # CABLE TV PLANS
@@ -163,68 +174,31 @@ class BigisubClient:
     # ============================================================
 
     def get_recharge_pin_plans(self) -> dict:
-        with httpx.Client(
-            http2=False,
-            follow_redirects=False,
-            timeout=30.0,
-        ) as client:
-            response = client.get(
-                self._url("/api/v2/vtu/recharge-pin/plans/"),
-                headers=self._headers(),
-            )
-
-        return self._handle_response(response)
+        return self._get_catalogue("/api/v2/vtu/recharge-pin/plans/")
 
     # ============================================================
     # RESULT CHECKER PRICES
     # ============================================================
 
     def get_result_checker_prices(self) -> dict:
-        with httpx.Client(
-            http2=False,
-            follow_redirects=False,
-            timeout=30.0,
-        ) as client:
-            response = client.get(
-                self._url("/api/v2/bills/result-checker/prices/"),
-                headers=self._headers(),
-            )
-
-        return self._handle_response(response)
+        return self._get_catalogue("/api/v2/bills/result-checker/prices/")
 
     # ============================================================
     # SMILE INTERNET PLANS
     # ============================================================
 
     def get_smile_plans(self) -> dict:
-        with httpx.Client(
-            http2=False,
-            follow_redirects=False,
-            timeout=30.0,
-        ) as client:
-            response = client.get(
-                self._url("/api/v2/isp/smile/plans/"),
-                headers=self._headers(),
-            )
-
-        return self._handle_response(response)
+        return self._get_catalogue("/api/v2/isp/smile/plans/")
 
     # ============================================================
     # BETTING BILLERS
     # ============================================================
 
     def get_betting_billers(self) -> dict:
-        with httpx.Client(
-            http2=False,
-            follow_redirects=False,
-            timeout=30.0,
-        ) as client:
-            response = client.get(
-                self._url("/api/v2/betting/billers/"),
-                headers=self._headers(),
-            )
+        return self._get_catalogue("/api/v2/betting/billers/")
 
-        return self._handle_response(response)
+    def get_electricity_providers(self) -> dict:
+        return self._get_catalogue("/api/v2/bills/electricity/providers/")
 
     # ============================================================
     # ELECTRICITY

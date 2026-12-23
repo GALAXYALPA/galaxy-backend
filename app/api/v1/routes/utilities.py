@@ -32,6 +32,22 @@ from app.services.admin_audit import create_admin_audit_log
 router = APIRouter(tags=["Utilities"])
 
 
+def customer_catalogue_price(terms: dict) -> dict:
+    """Expose approved customer prices only, never supplier costs or rule details."""
+    from app.api.v1.routes.pricing import PriceTerms
+
+    current = PriceTerms.model_validate(terms)
+    minimum_selling, minimum_total = current.calculate(current.minimum_kobo)
+    fixed = current.minimum_kobo == current.maximum_kobo
+    return {
+        "selling_price_kobo": minimum_selling if fixed else None,
+        "total_kobo": minimum_total if fixed else None,
+        "minimum_total_kobo": minimum_total,
+        "customer_fee_kobo": current.fee_kobo,
+        "currency": "NGN",
+    }
+
+
 class QuoteBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -88,8 +104,12 @@ def products(
                 or (not config and not item.terms.get("provider_cost_kobo"))):
             continue
         product = UtilityProduct.model_validate(config).public() if config else {}
-        result.append({"product": item.product, "minimum_kobo": item.terms["minimum_kobo"],
-                       "maximum_kobo": item.terms["maximum_kobo"], **product,
+        terms = item.terms
+        minimum = terms["minimum_kobo"]
+        maximum = terms["maximum_kobo"]
+        result.append({"product": item.product, "minimum_kobo": minimum,
+                       "maximum_kobo": maximum,
+                       **customer_catalogue_price(terms), **product,
                        "purchase_available": bool(provider and (availability(config["service"]) if availability and config else availability is None))})
     return result
 

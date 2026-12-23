@@ -68,13 +68,21 @@ def main():
                 description="Super administrator provisioned using the local bootstrap command.",
                 extra_data={"role": "super_admin", "is_active": True},
             ))
+            # Materialize only scalar values before the transaction closes. ORM
+            # instances are detached at this point and may have expired fields.
+            created_admin = {
+                "id": admin.id,
+                "email": admin.email,
+                "role": admin.role,
+                "is_active": admin.is_active,
+            }
 
         print()
         print("Admin created successfully.")
-        print(f"ID: {admin.id}")
-        print(f"Email: {admin.email}")
-        print(f"Role: {admin.role}")
-        print(f"Active: {admin.is_active}")
+        print(f"ID: {created_admin['id']}")
+        print(f"Email: {created_admin['email']}")
+        print(f"Role: {created_admin['role']}")
+        print(f"Active: {created_admin['is_active']}")
 
     except ValueError as exc:
         print(f"Error: {exc}")

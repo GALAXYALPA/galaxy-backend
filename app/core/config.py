@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     TOPIFY_SANDBOX_ENABLED: bool = False
     TOPIFY_SECRET_KEY: SecretStr = SecretStr("")
     TOPIFY_WEBHOOK_SECRET: SecretStr = SecretStr("")
+    TOPIFY_BUSINESS_ID: str = ""
+    TOPIFY_BANK_CODES: str = ""
     TOPIFY_TIMEOUT_SECONDS: float = Field(8, ge=1, le=30)
     PAYSTACK_ENABLED: bool = False
     PAYSTACK_LIVE_ENABLED: bool = False

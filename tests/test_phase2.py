@@ -100,6 +100,20 @@ class Phase2Tests(unittest.TestCase):
             raise RuntimeError(f"Test admin login failed with HTTP {response.status_code}.")
         cls.admin_headers = {"Authorization": "Bearer " + response.json()["access_token"]}
 
+    def setUp(self):
+        # Integration suites can outlast the short admin access-token lifetime.
+        # Issue a fresh persisted test session per test so long runs exercise
+        # application behavior rather than failing later with expired auth.
+        from app.auth.sessions import issue_session
+        from app.models import Admin
+
+        with self.session() as db:
+            admin = db.scalar(select(Admin).where(Admin.email == "compliance@example.com"))
+            if admin is None:
+                self.fail("The isolated support test administrator is missing.")
+            token = issue_session(db, admin.id, "admin")
+        self.admin_headers = {"Authorization": "Bearer " + token}
+
     def test_zz_price_versions_are_authorized_immutable_and_used_by_quotes(self):
         from sqlalchemy import text
         from sqlalchemy.exc import DBAPIError
@@ -134,9 +148,9 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual([row["active"] for row in history], [False, True])
         with self.session() as db, self.assertRaises(DBAPIError):
             db.execute(text("DELETE FROM product_price_versions WHERE product = :product"), {"product": product})
-        plan_route = "admin/pricing/bigisub.data.135"
+        plan_route = "admin/pricing/bigisub.data.93"
         catalogue_response = {"success": True, "data": [
-            {"id": 135, "network": 1, "network_name": "MTN", "plantype": "SME",
+            {"id": 93, "network": 1, "network_name": "MTN", "plantype": "SME",
              "size": "1 GB", "validity": "30 days", "amount": 100, "plan_disabled": False},
         ]}
         with patch("app.bigisub.service.BigisubService.get_data_plans", return_value=catalogue_response):
@@ -147,21 +161,25 @@ class Phase2Tests(unittest.TestCase):
             plan_route, headers=self.admin_headers,
             json={**terms, "provider_cost_kobo": 10000,
                   "minimum_kobo": 10000, "maximum_kobo": 10000,
-                  "utility": {"service": "data", "network": 1, "plan": 135,
+                  "utility": {"service": "data", "network": 1, "plan": 93,
                               "label": "MTN 1 GB SME · 30 days"}},
         )
         self.assertEqual(plan_price.status_code, 201, plan_price.text)
         with patch("app.bigisub.service.BigisubService.get_data_plans", return_value={
             "success": True, "data": [
-                {"id": 135, "plan_disabled": False, "amount": 100, "size": "1 GB"},
+                {"id": 93, "plan_disabled": False, "amount": 100, "size": "1 GB"},
                 {"id": 99, "plan_disabled": False, "amount": 90, "size": "2 GB"},
             ],
         }):
             catalog = self.client.get("bigisub/data/plans", headers=customer)
         self.assertEqual(catalog.status_code, 200, catalog.text)
         row, = catalog.json()["data"]
-        self.assertEqual(row["id"], 135)
+        self.assertEqual(row["id"], 93)
         self.assertEqual(row["amount"], "105.50")
+        self.assertEqual(catalog.json()["catalogue_status"]["supplier_products"], 2)
+        self.assertEqual(catalog.json()["catalogue_status"]["priced_products"], 1)
+        self.assertEqual(catalog.json()["catalogue_status"]["eligible_products"], 1)
+        self.assertEqual(catalog.json()["catalogue_status"]["awaiting_pricing_products"], 1)
         with self.assertRaisesRegex(DBAPIError, "Cannot downgrade with recorded product prices"):
             self.run_downgrade_step("6fdb2b7abf10_add_product_pricing")
 

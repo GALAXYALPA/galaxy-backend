@@ -96,14 +96,22 @@ def get_data_plans(
     if not isinstance(plans, list):
         raise HTTPException(502, "Invalid data catalogue.")
 
+    provider_rows = [
+        plan for plan in plans
+        if isinstance(plan, dict) and type(plan.get("id")) is int
+    ]
     products = {
         f"bigisub.data.{plan['id']}": plan
-        for plan in plans
-        if isinstance(plan, dict) and type(plan.get("id")) is int
-        and plan.get("plan_disabled") is False
+        for plan in provider_rows
+        if plan.get("plan_disabled") is False
     }
     if not products:
-        return {"success": True, "data": []}
+        return {"success": True, "data": [], "catalogue_status": {
+            "status": "empty" if not provider_rows else "unavailable",
+            "supplier_products": len(provider_rows), "provider_available_products": 0,
+            "priced_products": 0, "eligible_products": 0, "featured_products": 0,
+            "awaiting_pricing_products": 0, "unavailable_products": len(provider_rows),
+        }}
 
     current_prices = db.scalars(
         select(ProductPriceVersion)
@@ -112,9 +120,13 @@ def get_data_plans(
         .order_by(ProductPriceVersion.product, ProductPriceVersion.version.desc())
     )
     data = []
+    priced_products: set[str] = set()
+    unavailable_products = sum(1 for plan in provider_rows if plan.get("plan_disabled") is True)
     for row in current_prices:
         terms = PriceTerms.model_validate(row.terms)
         plan = products[row.product]
+        if terms.active:
+            priced_products.add(row.product)
         supplier = db.get(BigisubCatalogueProduct, row.product)
         actual_cost = _naira_kobo(plan.get("amount"))
         cost = terms.provider_cost_kobo
@@ -123,6 +135,7 @@ def get_data_plans(
                 or supplier.provider_cost_kobo is None or actual_cost != supplier.provider_cost_kobo
                 or not terms.active or cost is None or cost != supplier.provider_cost_kobo
                 or not terms.minimum_kobo <= cost <= terms.maximum_kobo):
+            unavailable_products += 1
             continue
         _, total = terms.calculate(cost)
         if total < actual_cost + terms.minimum_profit_kobo:
@@ -149,7 +162,18 @@ def get_data_plans(
             "promotion_starts_at": terms.promotion_starts_at,
             "promotion_expires_at": terms.promotion_expires_at,
         })
-    return {"success": True, "data": data}
+    awaiting_pricing = len(set(products) - priced_products)
+    status = "available" if data else "awaiting_pricing" if awaiting_pricing else "unavailable"
+    return {"success": True, "data": data, "catalogue_status": {
+        "status": status,
+        "supplier_products": len(provider_rows),
+        "provider_available_products": len(products),
+        "priced_products": len(priced_products),
+        "eligible_products": len(data),
+        "featured_products": sum(1 for plan in data if plan["featured"]),
+        "awaiting_pricing_products": awaiting_pricing,
+        "unavailable_products": unavailable_products,
+    }}
 
 
 # ============================================================

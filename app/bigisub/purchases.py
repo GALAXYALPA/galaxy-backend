@@ -14,6 +14,7 @@ from app.bigisub.catalogue import UtilityProduct
 from app.core.config import settings
 from app.database.database import get_db
 from app.models.product_price import ProductPriceVersion
+from app.models.bigisub_catalogue import BigisubCatalogueProduct
 from app.auth.transaction_pin import check_transaction_pin
 from app.bigisub.errors import ProviderUncertain
 from app.auth.ngn import has_ngn_eligibility
@@ -117,6 +118,9 @@ def quote(db: Session, user: User, product: str, recipient: str, face: int) -> U
     row = db.scalar(versions(product).limit(1))
     if row is None or not row.terms["active"]:
         raise HTTPException(404, "Pricing is unavailable for this product.")
+    catalogue = db.get(BigisubCatalogueProduct, product)
+    if catalogue is None or not catalogue.provider_available or catalogue.provider_disabled:
+        raise HTTPException(404, "This supplier product is unavailable or has not been synchronized.")
     terms = PriceTerms.model_validate(row.terms)
     if not terms.minimum_kobo <= face <= terms.maximum_kobo:
         raise HTTPException(422, "Order amount is outside the product limits.")
@@ -125,11 +129,15 @@ def quote(db: Session, user: User, product: str, recipient: str, face: int) -> U
     if terms.utility is not None and not terms.utility.accepts_recipient(recipient):
         raise HTTPException(422, "Invalid recipient for this utility product.")
     selling, total = terms.calculate(face)
+    effective_provider_cost = (catalogue.provider_cost_kobo if catalogue.provider_cost_kobo is not None
+                               else terms.cost(face))
+    if total < effective_provider_cost + terms.minimum_profit_kobo:
+        raise HTTPException(409, "Supplier cost changed. This product is paused until an administrator reviews pricing.")
     if total > 10**15:
         raise HTTPException(422, "Order total exceeds supported precision.")
     intent = UtilityIntent(
         user_id=user.id, product=product, price_version=row.version, recipient=recipient,
-        face_kobo=face, cost_kobo=terms.cost(face), selling_kobo=selling,
+        face_kobo=face, cost_kobo=effective_provider_cost, selling_kobo=selling,
         fee_kobo=terms.fee_kobo, state="quoted",
         expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
     )
@@ -151,6 +159,13 @@ def reserve(
     if (intent.expires_at <= datetime.now(timezone.utc) or latest is None
             or latest.version != intent.price_version or not latest.terms["active"]):
         raise HTTPException(409, "Utility quote expired or pricing changed. Request a new quote.")
+    catalogue = db.get(BigisubCatalogueProduct, intent.product)
+    if catalogue is None or not catalogue.provider_available or catalogue.provider_disabled:
+        raise HTTPException(409, "Supplier product is unavailable. Request a new quote after catalogue review.")
+    if catalogue.provider_cost_kobo is not None and catalogue.provider_cost_kobo != intent.cost_kobo:
+        raise HTTPException(409, "Supplier cost changed after this quote. Request a new quote before confirming.")
+    if catalogue.provider_cost_kobo is not None and intent.total < catalogue.provider_cost_kobo + int(latest.terms.get("minimum_profit_kobo", 0)):
+        raise HTTPException(409, "Supplier cost changed. This product is paused until an administrator reviews pricing.")
     if not provider.supports(intent.product, intent.recipient, intent.face_kobo):
         raise HTTPException(503, "This utility product is unavailable.")
     open_order = db.scalar(select(UtilityIntent.id).where(

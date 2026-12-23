@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 from app.auth.admin import get_current_admin
 from app.auth.dependencies import get_current_user
 from app.api.v1.routes.pricing import PriceTerms
+from app.api.v1.routes.pricing import _naira_kobo
+from app.models.bigisub_catalogue import BigisubCatalogueProduct
 from app.bigisub.service import BigisubService
 from app.database.database import get_db
 from app.models.product_price import ProductPriceVersion
@@ -113,10 +115,18 @@ def get_data_plans(
     for row in current_prices:
         terms = PriceTerms.model_validate(row.terms)
         plan = products[row.product]
+        supplier = db.get(BigisubCatalogueProduct, row.product)
+        actual_cost = _naira_kobo(plan.get("amount"))
         cost = terms.provider_cost_kobo
-        if not terms.active or cost is None or not terms.minimum_kobo <= cost <= terms.maximum_kobo:
+        if (supplier is None or not supplier.provider_available or supplier.provider_disabled
+                or supplier.provider_product_id != str(plan["id"])
+                or supplier.provider_cost_kobo is None or actual_cost != supplier.provider_cost_kobo
+                or not terms.active or cost is None or cost != supplier.provider_cost_kobo
+                or not terms.minimum_kobo <= cost <= terms.maximum_kobo):
             continue
         _, total = terms.calculate(cost)
+        if total < actual_cost + terms.minimum_profit_kobo:
+            continue
         promotion_live = bool(
             terms.promotion_active and terms.promotion_starts_at and terms.promotion_expires_at
             and terms.promotion_starts_at <= datetime.now(timezone.utc)

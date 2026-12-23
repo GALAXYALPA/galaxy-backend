@@ -5,7 +5,7 @@ import os
 import time
 import unittest
 from decimal import Decimal
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 from uuid import UUID, uuid4
 
 import httpx
@@ -135,14 +135,25 @@ class Phase2Tests(unittest.TestCase):
         with self.session() as db, self.assertRaises(DBAPIError):
             db.execute(text("DELETE FROM product_price_versions WHERE product = :product"), {"product": product})
         plan_route = "admin/pricing/bigisub.data.135"
+        catalogue_response = {"success": True, "data": [
+            {"id": 135, "network": 1, "network_name": "MTN", "plantype": "SME",
+             "size": "1 GB", "validity": "30 days", "amount": 100, "plan_disabled": False},
+        ]}
+        with patch("app.bigisub.service.BigisubService.get_data_plans", return_value=catalogue_response):
+            synced = self.client.get("admin/pricing/catalogue?refresh=true&category=data", headers=self.admin_headers)
+        self.assertEqual(synced.status_code, 200, synced.text)
+        self.assertEqual(synced.json()["sync_result"]["products_created"], 1)
         plan_price = self.client.post(
             plan_route, headers=self.admin_headers,
-            json={**terms, "provider_cost_kobo": 10001},
+            json={**terms, "provider_cost_kobo": 10000,
+                  "minimum_kobo": 10000, "maximum_kobo": 10000,
+                  "utility": {"service": "data", "network": 1, "plan": 135,
+                              "label": "MTN 1 GB SME · 30 days"}},
         )
         self.assertEqual(plan_price.status_code, 201, plan_price.text)
         with patch("app.bigisub.service.BigisubService.get_data_plans", return_value={
             "success": True, "data": [
-                {"id": 135, "plan_disabled": False, "amount": 70, "size": "1 GB"},
+                {"id": 135, "plan_disabled": False, "amount": 100, "size": "1 GB"},
                 {"id": 99, "plan_disabled": False, "amount": 90, "size": "2 GB"},
             ],
         }):
@@ -150,7 +161,7 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(catalog.status_code, 200, catalog.text)
         row, = catalog.json()["data"]
         self.assertEqual(row["id"], 135)
-        self.assertEqual(row["amount"], "105.51")
+        self.assertEqual(row["amount"], "105.50")
         with self.assertRaisesRegex(DBAPIError, "Cannot downgrade with recorded product prices"):
             self.run_downgrade_step("6fdb2b7abf10_add_product_pricing")
 
@@ -240,6 +251,23 @@ class Phase2Tests(unittest.TestCase):
             db.add(KycAttempt(
                 id=uuid4(), provider_id=uuid4(), user_id=user_id, environment=environment, status=status,
             ))
+
+    def seed_bigisub_catalogue(self, product, utility, cost_kobo, minimum_kobo, maximum_kobo):
+        from app.models import BigisubCatalogueProduct
+
+        with self.session.begin() as db:
+            if db.get(BigisubCatalogueProduct, product) is None:
+                db.add(BigisubCatalogueProduct(
+                    product=product, service=utility["service"],
+                    provider_product_id=str(product.rsplit(".", 1)[-1] if utility["service"] == "airtime" else
+                                            utility.get("variation_code") or utility.get("code") or
+                                            utility.get("plan") or utility.get("network") or product.rsplit(".", 1)[-1]),
+                    variant_key=str(utility.get("code") if utility["service"] == "cable" else
+                                    utility.get("meter_type") if utility["service"] == "electricity" else "default"),
+                    utility=utility, provider_metadata={}, provider_cost_kobo=cost_kobo,
+                    face_value_kobo=maximum_kobo, minimum_kobo=minimum_kobo, maximum_kobo=maximum_kobo,
+                    provider_available=True, provider_disabled=False,
+                ))
 
     def test_existing_records_and_signed_legacy_deposit_gate(self):
         headers = self.login("legacy@example.com", "legacy-test-password")
@@ -1921,6 +1949,7 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             service="airtime", network=1, label="Fixture airtime",
         ).model_dump(), "provider_cost_kobo": 700, "selling_price_kobo": 1000,
                  "fee_kobo": 100, "minimum_kobo": 1000, "maximum_kobo": 1000}
+        self.seed_bigisub_catalogue(product, terms["utility"], 700, 1000, 1000)
         self.assertEqual(self.client.post(pricing, headers=self.admin_headers, json=terms).status_code, 201)
 
         def quote(recipient):
@@ -2024,6 +2053,7 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         spec = UtilityProduct(service="airtime", label="MTN airtime", network=1)
         terms = {"previous_version": 0, "active": True, "utility": spec.model_dump(),
                  "fixed_markup_kobo": 200, "fee_kobo": 100, "minimum_kobo": 2500, "maximum_kobo": 5000}
+        self.seed_bigisub_catalogue(product, spec.model_dump(), None, 2500, 5000)
         self.assertEqual(self.client.post(f"admin/pricing/{product}", headers=self.admin_headers, json=terms).status_code, 201)
         self.assertEqual(self.client.get("admin/utilities/catalogue", headers=customer).status_code, 401)
         calls = []
@@ -2647,6 +2677,96 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.assertEqual(sent.status_code, 200, sent.text)
         self.assertEqual(self.client.get(f"support/conversations/{conversation['id']}/messages", headers=customer_headers).json()[-1]["content"], "We are checking this for you.")
         self.assertEqual(self.client.post(f"admin/support/conversations/{conversation['id']}/accept", headers=self.admin_headers).status_code, 409)
+
+    def test_zzzzzzzzzzzz_bigisub_catalogue_persists_products_preserves_prices_and_pauses_cost_increases(self):
+        from app.models import BigisubCatalogueAlert, BigisubCatalogueProduct, ProductPriceVersion
+
+        product = "bigisub.data.970135"
+        initial = {"success": True, "data": [{
+            "id": 970135, "network": 1, "network_name": "MTN", "plantype": "SME",
+            "size": "1 GB", "validity": "30 days", "amount": 100, "plan_disabled": False,
+        }]}
+
+        provider_methods = {
+            "get_data_plans": initial, "get_cable_plans": {"success": True, "data": []},
+            "get_electricity_providers": {"success": True, "data": {"providers": []}},
+            "get_result_checker_prices": {"success": True, "data": {"prices": []}},
+            "get_recharge_pin_plans": {"success": True, "data": []},
+            "get_smile_plans": {"success": True, "data": []},
+            "get_betting_billers": {"success": True, "data": []},
+        }
+        with patch.multiple("app.bigisub.service.BigisubService", **{
+            name: DEFAULT for name in provider_methods
+        }) as mocks:
+            for name in provider_methods:
+                mocks[name].return_value = provider_methods[name]
+            first = self.client.get("admin/pricing/catalogue?refresh=true", headers=self.admin_headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["sync_result"]["products_created"], 1)
+        first_row = next(item for item in first.json()["products"] if item["product"] == product)
+        self.assertFalse(first_row["priced"])
+
+        with patch.multiple("app.bigisub.service.BigisubService", **{
+            name: DEFAULT for name in provider_methods
+        }) as mocks:
+            for name in provider_methods:
+                mocks[name].return_value = provider_methods[name]
+            repeated = self.client.get("admin/pricing/catalogue?refresh=true", headers=self.admin_headers)
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        self.assertEqual(repeated.json()["sync_result"]["products_created"], 0)
+        self.assertEqual(repeated.json()["sync_result"]["products_unchanged"], 1)
+
+        approved_terms = {
+            "previous_version": 0, "active": True, "provider_cost_kobo": 10000,
+            "fixed_markup_kobo": 1000, "markup_bps": 0, "fee_kobo": 0,
+            "minimum_profit_kobo": 1000, "minimum_kobo": 10000, "maximum_kobo": 10000,
+            "utility": {"service": "data", "network": 1, "plan": 970135, "label": "MTN 1 GB SME · 30 days"},
+        }
+        published = self.client.post(f"admin/pricing/{product}", headers=self.admin_headers, json=approved_terms)
+        self.assertEqual(published.status_code, 201, published.text)
+
+        increased = {"success": True, "data": [{**initial["data"][0], "amount": 120}]}
+        increased_responses = {**provider_methods, "get_data_plans": increased}
+        with patch.multiple("app.bigisub.service.BigisubService", **{
+            name: DEFAULT for name in increased_responses
+        }) as mocks:
+            for name in increased_responses:
+                mocks[name].return_value = increased_responses[name]
+            second = self.client.get("admin/pricing/catalogue?refresh=true", headers=self.admin_headers)
+        self.assertEqual(second.status_code, 200, second.text)
+        row = next(item for item in second.json()["products"] if item["product"] == product)
+        self.assertTrue(row["supplier_cost_changed"])
+        self.assertFalse(row["purchase_available"])
+        self.assertEqual(row["provider_cost_kobo"], 12000)
+        self.assertEqual(second.json()["sync_result"]["supplier_cost_changes"][0]["current_cost_kobo"], 12000)
+        self.assertTrue(second.json()["sync_result"]["supplier_cost_changes"][0]["requires_review"])
+        with self.session() as db:
+            price_rows = list(db.scalars(select(ProductPriceVersion).where(ProductPriceVersion.product == product)))
+            catalogue_row = db.get(BigisubCatalogueProduct, product)
+            alerts = list(db.scalars(select(BigisubCatalogueAlert).where(BigisubCatalogueAlert.product == product)))
+        self.assertEqual(len(price_rows), 1)
+        self.assertEqual(price_rows[0].terms["provider_cost_kobo"], 10000)
+        self.assertEqual(catalogue_row.provider_cost_kobo, 12000)
+        self.assertEqual(len(alerts), 1)
+
+        failure_methods = {**increased_responses}
+        with patch.multiple("app.bigisub.service.BigisubService", **{
+            name: DEFAULT for name in failure_methods
+        }) as mocks:
+            for name in failure_methods:
+                if name == "get_data_plans":
+                    mocks[name].side_effect = RuntimeError("fixture provider timeout")
+                else:
+                    mocks[name].return_value = failure_methods[name]
+            failed = self.client.get("admin/pricing/catalogue?refresh=true", headers=self.admin_headers)
+        self.assertEqual(failed.status_code, 200, failed.text)
+        self.assertEqual(failed.json()["sync_result"]["status"], "partial")
+        self.assertIn("data", failed.json()["sync_result"]["provider_errors"])
+        with self.session() as db:
+            preserved = db.get(BigisubCatalogueProduct, product)
+        self.assertIsNotNone(preserved)
+        self.assertTrue(preserved.provider_available)
+        self.assertEqual(preserved.provider_cost_kobo, 12000)
 
 
 if __name__ == "__main__":

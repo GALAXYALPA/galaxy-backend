@@ -21,6 +21,7 @@ from app.bigisub.purchases import (
 )
 from app.database.database import get_db
 from app.models.admin import Admin
+from app.models.bigisub_catalogue import BigisubCatalogueProduct
 from app.models.admin_audit_log import AdminAuditLog
 from app.models.transaction import Transaction
 from app.models.product_price import ProductPriceVersion
@@ -99,18 +100,30 @@ def products(
     result = []
     availability = getattr(provider, "product_available", None)
     for item in db.execute(select(latest)):
+        catalogue = db.get(BigisubCatalogueProduct, item.product)
+        if catalogue is None or not catalogue.provider_available or catalogue.provider_disabled:
+            continue
         config = item.terms.get("utility")
         if (not item.terms["active"] or len(item.product.split(".")) < 3 or item.product.split(".")[1] not in SERVICE_TYPES
                 or (not config and not item.terms.get("provider_cost_kobo"))):
             continue
         product = UtilityProduct.model_validate(config).public() if config else {}
         terms = item.terms
+        from app.api.v1.routes.pricing import PriceTerms
+
+        verified_terms = PriceTerms.model_validate(terms)
+        selling, total = verified_terms.calculate(verified_terms.minimum_kobo)
+        current_cost = catalogue.provider_cost_kobo
+        if current_cost is not None and total < current_cost + verified_terms.minimum_profit_kobo:
+            continue
+        if not provider or (availability and config and not availability(config["service"])):
+            continue
         minimum = terms["minimum_kobo"]
         maximum = terms["maximum_kobo"]
         result.append({"product": item.product, "minimum_kobo": minimum,
                        "maximum_kobo": maximum,
                        **customer_catalogue_price(terms), **product,
-                       "purchase_available": bool(provider and (availability(config["service"]) if availability and config else availability is None))})
+                       "purchase_available": True})
     return result
 
 

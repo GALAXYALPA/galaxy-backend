@@ -1,4 +1,6 @@
 import os
+import asyncio
+import logging
 import re
 
 from contextlib import asynccontextmanager
@@ -12,6 +14,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from fastapi import HTTPException
+
+logger = logging.getLogger(__name__)
 
 from app.core.config import Settings
 
@@ -280,10 +284,43 @@ async def lifespan(_app):
     if settings.ALPA_DEPLOYMENT_PREVIEW:
         validate_preview(settings)
     from app.database.database import engine
+    catalogue_task = None
+    if settings.BIGISUB_CATALOGUE_AUTO_SYNC_ENABLED:
+        catalogue_task = asyncio.create_task(_bigisub_catalogue_scheduler())
     try:
         yield
     finally:
+        if catalogue_task is not None:
+            catalogue_task.cancel()
+            try:
+                await catalogue_task
+            except asyncio.CancelledError:
+                pass
         engine.dispose()
+
+
+async def _bigisub_catalogue_scheduler() -> None:
+    """Periodically run read-only supplier synchronization with DB lock fencing."""
+    from app.core.config import settings
+
+    interval = settings.BIGISUB_CATALOGUE_SYNC_INTERVAL_MINUTES * 60
+    while True:
+        try:
+            from app.database.database import SessionLocal
+            from app.services.bigisub_catalogue_sync import synchronize_bigisub_catalogue
+
+            def sync_once():
+                with SessionLocal() as db:
+                    return synchronize_bigisub_catalogue(db)
+
+            result = await asyncio.to_thread(sync_once)
+            logger.info("Scheduled BigiSub catalogue sync status=%s products=%s", result.get("status"),
+                        result.get("products_retrieved", 0))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Scheduled BigiSub catalogue sync failed error_type=%s", type(exc).__name__)
+        await asyncio.sleep(interval)
 
 
 def readiness() -> dict:

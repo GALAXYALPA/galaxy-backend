@@ -4,7 +4,8 @@ param(
     [string]$Suite = 'All',
     [string]$TestName = '',
     [string]$Container = 'alpa-payment-test',
-    [string]$RepositoryPath = ''
+    [string]$RepositoryPath = '',
+    [string]$PythonExecutable = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,9 +15,9 @@ if ($Container -ne 'alpa-payment-test') { throw 'Refusing test run: only the ded
 
 if ($Suite -eq 'All') {
     Write-Host 'Running the complete suite in isolated unit and PostgreSQL integration processes to prevent cached application settings from leaking between suites.' -ForegroundColor Cyan
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Suite Unit -Container $Container -RepositoryPath $repo
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Suite Unit -Container $Container -RepositoryPath $repo -PythonExecutable $PythonExecutable
     if ($LASTEXITCODE -ne 0) { throw "Backend unit suite failed with exit code $LASTEXITCODE." }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Suite Integration -Container $Container -RepositoryPath $repo
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Suite Integration -Container $Container -RepositoryPath $repo -PythonExecutable $PythonExecutable
     if ($LASTEXITCODE -ne 0) { throw "PostgreSQL integration suite failed with exit code $LASTEXITCODE." }
     Write-Host 'Complete backend regression passed: unit and PostgreSQL integration suites both succeeded on separate fresh databases.' -ForegroundColor Green
     exit 0
@@ -138,9 +139,12 @@ try {
         throw 'Refusing test run: generated database URL did not pass isolation checks.'
     }
 
-    $python = Join-Path $repo '.venv312\Scripts\python.exe'
-    if (-not (Test-Path -LiteralPath $python)) { $python = Join-Path (Split-Path -Parent $PSScriptRoot) '.venv312\Scripts\python.exe' }
-    if (-not (Test-Path -LiteralPath $python)) { $python = 'python' }
+    if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
+        $python = (Resolve-Path -LiteralPath $PythonExecutable).Path
+    } else {
+        $python = Join-Path $repo '.venv312\Scripts\python.exe'
+        if (-not (Test-Path -LiteralPath $python)) { $python = 'python' }
+    }
     $env:ALPA_TEST_PROJECT_ROOT = $repo
     Write-Host "Running $Suite suite against a fresh isolated PostgreSQL database ($database) on 127.0.0.1:$hostPort. Credentials are hidden." -ForegroundColor Cyan
     & $python (Join-Path $PSScriptRoot 'run_phase2_tests.py')

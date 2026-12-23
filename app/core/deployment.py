@@ -189,6 +189,10 @@ def _disable_optional_provider_capabilities(config: Settings) -> dict[str, str]:
 
 def _validate_authorized_provider_config(config: Settings) -> None:
     """Validate explicitly enabled production providers without activating any of them."""
+    if config.PAYSTACK_TEST_WALLET_CREDIT_ENABLED:
+        raise RuntimeError("Hosted startup forbids test-mode wallet credits.")
+    if config.TOPIFY_TEST_WALLET_CREDIT_ENABLED:
+        raise RuntimeError("Hosted startup forbids Topify sandbox wallet credits.")
     if config.LEGACY_OPENING_FIXTURE_ENABLED:
         raise RuntimeError("Hosted startup forbids legacy opening-balance fixtures.")
     if config.CHANGENOW_WEBHOOK_ALLOW_UNSIGNED:

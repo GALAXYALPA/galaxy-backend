@@ -14,6 +14,7 @@ from app.models.finance import FinanceJournal
 from app.models.paystack import PaystackCustomer, PaystackDeposit, PaystackEvent, PaystackVirtualAccount
 from app.models.user import User
 from app.models.wallet import Wallet
+from sqlalchemy.engine import make_url
 from app.paystack.client import REFERENCE, api, enabled
 from app.paystack.customers import customer_record, provider_id, reconcile_account
 from app.wallet.service import WalletService
@@ -116,6 +117,21 @@ def risk_notice(db: Session, current: str, reference: str, identifier: int) -> b
     ) is not None
 
 
+def _isolated_test_wallet_credit_enabled(db: Session) -> bool:
+    """Constrain sandbox wallet credits to disposable loopback PostgreSQL DBs."""
+    if not settings.PAYSTACK_TEST_WALLET_CREDIT_ENABLED or settings.ALPA_HOSTED_SECURITY:
+        return False
+    try:
+        url = make_url(db.get_bind().url)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return (
+        url.get_backend_name() == "postgresql"
+        and url.host in {"127.0.0.1", "localhost"}
+        and bool(url.database and url.database.startswith("phase2_test_"))
+    )
+
+
 def finalize(
     db: Session, reference: str, *, owner: UUID | None = None, release: bool = False,
     compliance: bool = False, expected_id: int | None = None,
@@ -214,7 +230,25 @@ def finalize(
     if row.transaction_id is not None or row.status == "reversed":
         return row
     if current == "test":
-        row.status = "test_verified"
+        if not _isolated_test_wallet_credit_enabled(db):
+            row.status = "test_verified"
+            return row
+        # This optional path exists only for isolated integration testing. It
+        # must satisfy the same customer eligibility and wallet checks as a
+        # normal credit. The durable provider ID and unique transaction
+        # reference keep duplicate verification idempotent.
+        if (row.source != "checkout" or not active or not has_ngn_eligibility(db, customer.user_id)
+                or wallet.status.lower() != "active" or row.review):
+            row.status = "test_verified"
+            return row
+        credit = WalletService.credit(
+            db, wallet_id=wallet.id, amount=Decimal(amount).scaleb(-2),
+            reference=f"PS-TEST-{identifier}", provider="paystack_test",
+            provider_reference=reference, description="Isolated Paystack sandbox deposit",
+        )
+        db.flush()
+        row.transaction_id = credit.id
+        row.status = "test_credited"
         return row
     approved = active and has_ngn_eligibility(db, customer.user_id)
     if (

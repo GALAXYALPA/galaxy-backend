@@ -47,7 +47,11 @@ class Settings(BaseSettings):
     TOPIFY_BUSINESS_ID: str = ""
     TOPIFY_BANK_CODES: str = ""
     TOPIFY_TIMEOUT_SECONDS: float = Field(8, ge=1, le=30)
+    TOPIFY_TEST_WALLET_CREDIT_ENABLED: bool = False
     PAYSTACK_ENABLED: bool = False
+    # Test-mode credits may only be enabled for an explicitly named isolated
+    # loopback PostgreSQL test database. Hosted startup rejects this setting.
+    PAYSTACK_TEST_WALLET_CREDIT_ENABLED: bool = False
     PAYSTACK_LIVE_ENABLED: bool = False
     PAYSTACK_DVA_ENABLED: bool = False
     PAYSTACK_WITHDRAWALS_ENABLED: bool = False

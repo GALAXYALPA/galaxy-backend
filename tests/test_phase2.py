@@ -672,6 +672,147 @@ class Phase2Tests(unittest.TestCase):
             headers = {"X-Paystack-Signature": "0" * 128}
         return self.client.post("paystack/webhook", headers=headers, content=body)
 
+    def topify_notify(self, data, *, valid=True):
+        body = json.dumps({"event": "charge.success", "data": data}, separators=(",", ":")).encode()
+        secret = "topify-test-webhook-secret"
+        signature = hmac.new(secret.encode(), body, hashlib.sha512).hexdigest()
+        if not valid:
+            signature = "0" * 128
+        headers = {"X-Topify-Signature": signature, "X-Topify-Event": "charge.success",
+                   "X-Topify-Delivery": "delivery-fixture-01"}
+        return self.client.post("webhooks/topify", headers=headers, content=body)
+
+    def topify_user_and_account(self, name):
+        from app.models import User, Wallet
+        user_id, headers, _ = self.customer(name, ngn=True)
+        stale_headers = headers
+        account_number = f"{int(hashlib.sha256(name.encode()).hexdigest()[:16], 16) % 10_000_000_000:010d}"
+        customer_code = "CUS-TOPIFY-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+        with self.session.begin() as db:
+            user = db.get(User, user_id)
+            phone_suffix = int(hashlib.sha256(name.encode()).hexdigest()[:8], 16) % 100_000_000
+            user.first_name, user.last_name, user.phone = "Test", "Topify", f"080{phone_suffix:08d}"
+        # The database security trigger revokes all sessions after contact data changes.
+        self.assertEqual(self.client.get("auth/me", headers=stale_headers).status_code, 401)
+        headers = self.login(f"{name}@example.com", "customer-test-password")
+        # The replacement login must resolve to a live customer-realm session before provisioning.
+        session_check = self.client.get("auth/me", headers=headers)
+        self.assertEqual(session_check.status_code, 200, session_check.text)
+        from pydantic import SecretStr
+        with patch.multiple(
+            "app.core.config.settings", TOPIFY_SANDBOX_ENABLED=True,
+            TOPIFY_SECRET_KEY=SecretStr("sk_test_fixture"),
+            TOPIFY_WEBHOOK_SECRET=SecretStr("topify-test-webhook-secret"),
+            TOPIFY_BUSINESS_ID="synthetic-business", TOPIFY_BANK_CODES="20946",
+        ), patch("app.services.topify_deposits.TopifyClient.reserve", return_value={
+            "customer": {"customer_code": customer_code, "email": f"{name}@example.com"},
+            "accounts": [{"provider": "palmpay", "account_number": account_number,
+                          "bank_name": "PalmPay Test", "account_name": "TEST TOPIFY",
+                          "is_active": True, "is_sandbox": True}],
+        }):
+            response = self.client.post("payments/topify/virtual-account/provision", headers=headers)
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()[0]["account_number"], account_number)
+        with self.session() as db:
+            wallet = db.scalar(select(Wallet).where(Wallet.user_id == user_id))
+        return user_id, headers, customer_code, account_number, wallet.id
+
+    def topify_charge(self, customer_code, account_number, reference=None):
+        token = uuid4().hex
+        return {"reference": reference or "TPY-" + token, "provider_reference": "BANK-" + token,
+                "provider": "palmpay",
+                "amount": 25000, "fee": 500, "currency": "NGN", "status": "success",
+                "customer": {"customer_code": customer_code, "email": "test@example.com"},
+                "virtual_account": {"provider": "palmpay", "account_number": account_number,
+                                    "bank_name": "PalmPay Test"}}
+
+    def test_topify_authoritative_deposit_credit_is_idempotent_and_net_of_fee(self):
+        from pydantic import SecretStr
+        from app.models import TopifyDeposit
+        from app.services.topify import TopifyClient
+
+        user_id, headers, customer_code, account_number, _ = self.topify_user_and_account("topify-credit")
+        charge = self.topify_charge(customer_code, account_number)
+        with patch("app.core.config.settings.TOPIFY_SANDBOX_ENABLED", True), \
+             patch("app.core.config.settings.TOPIFY_WEBHOOK_SECRET", SecretStr("topify-test-webhook-secret")), \
+             patch("app.core.config.settings.TOPIFY_TEST_WALLET_CREDIT_ENABLED", True), \
+             patch("app.core.config.settings.ALPA_HOSTED_SECURITY", False), \
+             patch.object(TopifyClient, "verify", return_value={
+                 "reference": charge["reference"], "amount": 25000, "fee": 500, "status": "success",
+             }):
+            first = self.topify_notify(charge)
+            duplicate = self.topify_notify(charge)
+            reconciled = self.client.post(
+                f"admin/payments/topify/events/{charge['reference']}/verify", headers=self.admin_headers,
+            )
+            repeated = self.client.post(
+                f"admin/payments/topify/events/{charge['reference']}/verify", headers=self.admin_headers,
+            )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(duplicate.status_code, 200, duplicate.text)
+        self.assertEqual(reconciled.json()["status"], "credited", reconciled.text)
+        self.assertEqual(repeated.json()["status"], "credited")
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "245.00")
+        self.assertEqual(len(self.client.get("wallet/transactions", headers=headers).json()), 1)
+        with self.session() as db:
+            deposit = db.get(TopifyDeposit, charge["reference"])
+            self.assertEqual(deposit.status, "credited")
+            self.assertIsNotNone(deposit.transaction_id)
+
+    def test_topify_invalid_signature_unknown_account_and_amount_mismatch_are_never_credited(self):
+        from pydantic import SecretStr
+        from app.services.topify import TopifyClient
+
+        _, headers, customer_code, account_number, _ = self.topify_user_and_account("topify-review")
+        unknown = self.topify_charge(customer_code, "0000000000")
+        mismatched = self.topify_charge(customer_code, account_number)
+        with patch("app.core.config.settings.TOPIFY_SANDBOX_ENABLED", True), \
+             patch("app.core.config.settings.TOPIFY_WEBHOOK_SECRET", SecretStr("topify-test-webhook-secret")), \
+             patch("app.core.config.settings.TOPIFY_TEST_WALLET_CREDIT_ENABLED", True), \
+             patch("app.core.config.settings.ALPA_HOSTED_SECURITY", False):
+            self.assertEqual(self.topify_notify(unknown, valid=False).status_code, 401)
+            self.assertEqual(self.topify_notify(unknown).status_code, 200)
+            with patch.object(TopifyClient, "verify", return_value={
+                "reference": unknown["reference"], "amount": unknown["amount"],
+                "fee": unknown["fee"], "status": "success",
+            }):
+                self.assertEqual(self.client.post(
+                    f"admin/payments/topify/events/{unknown['reference']}/verify", headers=self.admin_headers,
+                ).json()["status"], "unknown_account")
+            self.assertEqual(self.topify_notify(mismatched).status_code, 200)
+            with patch.object(TopifyClient, "verify", return_value={
+                "reference": mismatched["reference"], "amount": mismatched["amount"] + 1,
+                "fee": mismatched["fee"], "status": "success",
+            }):
+                self.assertEqual(self.client.post(
+                    f"admin/payments/topify/events/{mismatched['reference']}/verify", headers=self.admin_headers,
+                ).json()["status"], "review_required")
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "0.00")
+
+    def test_topify_concurrent_reconciliation_posts_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from pydantic import SecretStr
+        from app.services.topify import TopifyClient
+
+        _, headers, customer_code, account_number, _ = self.topify_user_and_account("topify-concurrent")
+        charge = self.topify_charge(customer_code, account_number)
+        with patch("app.core.config.settings.TOPIFY_SANDBOX_ENABLED", True), \
+             patch("app.core.config.settings.TOPIFY_WEBHOOK_SECRET", SecretStr("topify-test-webhook-secret")), \
+             patch("app.core.config.settings.TOPIFY_TEST_WALLET_CREDIT_ENABLED", True), \
+             patch("app.core.config.settings.ALPA_HOSTED_SECURITY", False), \
+             patch.object(TopifyClient, "verify", return_value={
+                 "reference": charge["reference"], "amount": charge["amount"],
+                 "fee": charge["fee"], "status": "success",
+             }):
+            self.assertEqual(self.topify_notify(charge).status_code, 200)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(lambda _: self.client.post(
+                    f"admin/payments/topify/events/{charge['reference']}/verify", headers=self.admin_headers,
+                ), range(2)))
+        self.assertEqual([response.status_code for response in responses], [200, 200])
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "245.00")
+        self.assertEqual(len(self.client.get("wallet/transactions", headers=headers).json()), 1)
+
     def test_independent_verification_and_bank_management(self):
         self.withdrawal_transport()
         user_id, customer, _ = self.customer("independent-verification")
@@ -928,6 +1069,23 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             self.assertEqual(self.client.get(f"paystack/deposit/verify/{reference}", headers=headers).json()["status"],
                              "test_verified")
         self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "0.00")
+
+    def test_paystack_sandbox_wallet_credit_is_isolated_idempotent_and_opt_in(self):
+        from pydantic import SecretStr
+        merchant, _ = self.paystack_transport()
+        _, headers, _ = self.customer("paystack-test-isolated-credit", ngn=True)
+        merchant["mode"] = "test"
+        with patch("app.core.config.settings.PAYSTACK_SECRET_KEY", SecretStr("sk_test_fixture")), \
+             patch("app.core.config.settings.PAYSTACK_TEST_WALLET_CREDIT_ENABLED", True), \
+             patch("app.core.config.settings.ALPA_HOSTED_SECURITY", False):
+            reference = self.initialize_paystack(headers, key="test-credit", amount=25000).json()["reference"]
+            first = self.client.get(f"paystack/deposit/verify/{reference}", headers=headers)
+            second = self.client.get(f"paystack/deposit/verify/{reference}", headers=headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["status"], "test_credited")
+        self.assertEqual(second.json()["status"], "test_credited")
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "250.00")
+        self.assertEqual(len(self.client.get("wallet/transactions", headers=headers).json()), 1)
 
     def test_paystack_dispute_freezes_spending_without_rewriting_ledger(self):
         merchant, _ = self.paystack_transport()
@@ -1912,8 +2070,15 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
 
         product = "bigisub.airtime.fixture"
         pricing = "admin/pricing/" + product
-        terms = {"previous_version": 0, "active": True, "provider_cost_kobo": 700,
-                 "selling_price_kobo": 1000, "fee_kobo": 100, "minimum_kobo": 500, "maximum_kobo": 2000}
+        # The current pricing contract treats airtime as a variable-amount
+        # service unless the fixture explicitly fixes its face-value range.
+        # Keep this synthetic product fixed at the amount used by the test so
+        # its explicit supplier and selling prices remain valid.
+        from app.bigisub.catalogue import UtilityProduct
+        terms = {"previous_version": 0, "active": True, "utility": UtilityProduct(
+            service="airtime", network=1, label="Fixture airtime",
+        ).model_dump(), "provider_cost_kobo": 700, "selling_price_kobo": 1000,
+                 "fee_kobo": 100, "minimum_kobo": 1000, "maximum_kobo": 1000}
         self.assertEqual(self.client.post(pricing, headers=self.admin_headers, json=terms).status_code, 201)
 
         def quote(recipient):
@@ -2544,7 +2709,10 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
                                               json={"current_pin": "9876", "pin": "4321"}).status_code, 200)
 
         signed_event = {"event": "charge.success", "data": {
-            "reference": "TXN-fixture", "currency": "NGN", "status": "success", "amount": 100000, "fee": 1000,
+            "reference": "TXN-fixture", "provider_reference": "BANK-fixture", "currency": "NGN",
+            "status": "success", "amount": 100000, "fee": 1000,
+            "customer": {"customer_code": "CUS-fixture"},
+            "virtual_account": {"account_number": "0000001234"},
         }}
         with patch.multiple("app.core.config.settings", TOPIFY_SANDBOX_ENABLED=True,
                             TOPIFY_SECRET_KEY=SecretStr("sk_test_fixture"),
@@ -2556,8 +2724,9 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             for _ in range(2):
                 self.assertEqual(self.client.post(endpoint, content=body, headers={"X-Topify-Signature": signature}).status_code, 200)
             events = self.client.get("admin/payments/topify/events", headers=self.admin_headers).json()
-            self.assertEqual(len(events), 1)
-            self.assertEqual(events[0]["fee_kobo"], 1000)
+            fixture_events = [row for row in events if row["reference"] == "TXN-fixture"]
+            self.assertEqual(len(fixture_events), 1)
+            self.assertEqual(fixture_events[0]["fee_kobo"], 1000)
             self.assertEqual(self.client.get("wallet", headers=new_headers).json()["balance"], "0.00")
 
             def fake_topify(request):
@@ -2572,7 +2741,7 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
                                             business_id="fixture-business", bank_code="30901")["reference"], "TXN-fixture")
             with self.assertRaises(ValueError):
                 client.reserve(email="fixture@example.com", name="Fixture", phone="08000000000",
-                               business_id="fixture-business", bank_code="20946")
+                               business_id="fixture-business", bank_code="20946", identity_type="bvn")
 
 
     def test_support_chat_persistence_ownership_assignment_and_idempotency(self):

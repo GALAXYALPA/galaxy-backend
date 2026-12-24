@@ -105,7 +105,7 @@ class Phase2Tests(unittest.TestCase):
         # Issue a fresh persisted test session per test so long runs exercise
         # application behavior rather than failing later with expired auth.
         from app.auth.sessions import issue_session
-        from app.models import Admin
+        from app.models import Admin, NgnVerificationPolicy
 
         with self.session() as db:
             admin = db.scalar(select(Admin).where(Admin.email == "compliance@example.com"))
@@ -113,6 +113,12 @@ class Phase2Tests(unittest.TestCase):
                 self.fail("The isolated support test administrator is missing.")
             token = issue_session(db, admin.id, "admin")
         self.admin_headers = {"Authorization": "Bearer " + token}
+        # Keep this optional persisted policy from leaking between test cases,
+        # including when an assertion fails before a test can restore it.
+        with self.session.begin() as db:
+            policy = db.get(NgnVerificationPolicy, 1)
+            if policy is not None:
+                policy.require_bytid = False
 
     def test_zz_price_versions_are_authorized_immutable_and_used_by_quotes(self):
         from sqlalchemy import text
@@ -291,7 +297,7 @@ class Phase2Tests(unittest.TestCase):
         headers = self.login("legacy@example.com", "legacy-test-password")
         wallet = self.client.get("wallet", headers=headers).json()
         self.assertEqual(wallet["balance"], "25.00")
-        self.assertIsNone(wallet["account_number"])
+        self.assertEqual(wallet["account_number"], "0123456789")
         history = self.client.get("wallet/transactions", headers=headers).json()
         self.assertEqual([item["reference"] for item in history], ["legacy-payment"])
 
@@ -307,7 +313,13 @@ class Phase2Tests(unittest.TestCase):
         response = self.client.get("monnify/deposits", headers=headers)
         self.assertEqual(sum(item["status"] == "held" for item in response.json()), 1)
         self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "25.00")
-        self.assertEqual(self.client.post("monnify/deposits/legacy-hold/release", headers=headers).status_code, 403)
+        with patch("app.monnify.deposits.MonnifyClient.get", return_value={
+            "requestSuccessful": True, "responseBody": payment,
+        }):
+            released = self.client.post("monnify/deposits/legacy-hold/release", headers=headers)
+        self.assertEqual(released.status_code, 200, released.text)
+        self.assertEqual(released.json()["status"], "released")
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "40.00")
 
         from sqlalchemy.exc import DBAPIError
         with self.assertRaisesRegex(DBAPIError, "Cannot downgrade while Monnify deposit records exist"):
@@ -409,7 +421,7 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(self.notify_monnify(payment).json()["status"], "reversed")
         self.assertEqual(self.client.get("wallet", headers=owner).json()["balance"], "0.00")
 
-    def test_rejected_expired_revoked_and_sandbox_kyc_block_initiation(self):
+    def test_rejected_expired_revoked_and_sandbox_kyc_only_blocks_crypto_initiation(self):
         exchange = {"from_currency": "btc", "to_currency": "eth", "from_amount": "0.01", "address": "test-destination"}
         for status, environment in (("rejected", "live"), ("expired", "live"), ("approved", "sandbox"), ("approved", "live")):
             name = f"gate-{status}-{environment}"
@@ -425,11 +437,19 @@ class Phase2Tests(unittest.TestCase):
             for mode in (("live", "sandbox") if environment == "sandbox" else ("live",)):
                 with self.subTest(kyc=status, environment=environment, mode=mode):
                     with patch("app.bytid.settings.BYTID_ENVIRONMENT", mode):
-                        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 403)
+                        capabilities = self.client.get("auth/capabilities", headers=headers).json()
+                        self.assertTrue(capabilities["ngn_wallet_eligible"])
+                        self.assertFalse(capabilities["crypto_trading_eligible"])
                         self.assertEqual(self.client.post("changenow/exchanges", headers=headers, json=exchange).status_code, 403)
-                        payment = self.monnify_payment(f"{name}-deposit", name)
+                        reference = f"{name}-deposit-{mode}"
+                        payment = self.monnify_payment(reference, name)
                         self.assertEqual(self.notify_monnify(payment).json()["status"], "held")
-                        self.assertEqual(self.client.post(f"monnify/deposits/{name}-deposit/release", headers=headers).status_code, 403)
+                        with patch("app.monnify.deposits.MonnifyClient.get", return_value={
+                            "requestSuccessful": True, "responseBody": payment,
+                        }):
+                            released = self.client.post(f"monnify/deposits/{reference}/release", headers=headers)
+                        self.assertEqual(released.status_code, 200, released.text)
+                        self.assertEqual(released.json()["status"], "released")
                         self.assertEqual(self.client.get("wallet/transactions", headers=headers).status_code, 200)
     def test_changenow_callbacks_use_only_authenticated_provider_data(self):
         from app.models import CryptoExchange
@@ -537,7 +557,7 @@ class Phase2Tests(unittest.TestCase):
 
         self.assertEqual(self.client.get("kyc", headers=headers).json()["status"], "not_started")
         self.assertIn(self.client.post("kyc/submit").status_code, (401, 403))
-        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 403)
+        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 401)
         self.assertEqual(self.client.post("changenow/exchanges", headers=headers, json=exchange).status_code, 403)
 
         results = {}
@@ -597,7 +617,7 @@ class Phase2Tests(unittest.TestCase):
             self.assertEqual({item.status for item in attempts}, {"approved", "rejected"})
             self.assertTrue(all(item.verification_url is None for item in attempts))
 
-        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 403)
+        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 401)
         self.review_ngn(user_id)
         self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 401)
         withdrawal["transaction_pin"] = "1234"
@@ -718,12 +738,155 @@ class Phase2Tests(unittest.TestCase):
             headers = {"X-Paystack-Signature": "0" * 128}
         return self.client.post("paystack/webhook", headers=headers, content=body)
 
+    def topify_notify(self, data, *, valid=True):
+        body = json.dumps({"event": "charge.success", "data": data}, separators=(",", ":")).encode()
+        secret = "topify-test-webhook-secret"
+        signature = hmac.new(secret.encode(), body, hashlib.sha512).hexdigest()
+        if not valid:
+            signature = "0" * 128
+        headers = {"X-Topify-Signature": signature, "X-Topify-Event": "charge.success",
+                   "X-Topify-Delivery": "delivery-fixture-01"}
+        return self.client.post("webhooks/topify", headers=headers, content=body)
+
+    def topify_user_and_account(self, name):
+        from app.models import User, Wallet
+        user_id, headers, _ = self.customer(name, ngn=True)
+        stale_headers = headers
+        account_number = f"{int(hashlib.sha256(name.encode()).hexdigest()[:16], 16) % 10_000_000_000:010d}"
+        customer_code = "CUS-TOPIFY-" + hashlib.sha256(name.encode()).hexdigest()[:16]
+        with self.session.begin() as db:
+            user = db.get(User, user_id)
+            phone_suffix = int(hashlib.sha256(name.encode()).hexdigest()[:8], 16) % 100_000_000
+            user.first_name, user.last_name, user.phone = "Test", "Topify", f"080{phone_suffix:08d}"
+        # The database security trigger revokes all sessions after contact data changes.
+        self.assertEqual(self.client.get("auth/me", headers=stale_headers).status_code, 401)
+        headers = self.login(f"{name}@example.com", "customer-test-password")
+        # The replacement login must resolve to a live customer-realm session before provisioning.
+        session_check = self.client.get("auth/me", headers=headers)
+        self.assertEqual(session_check.status_code, 200, session_check.text)
+        from pydantic import SecretStr
+        with patch.multiple(
+            "app.core.config.settings", TOPIFY_SANDBOX_ENABLED=True,
+            TOPIFY_SECRET_KEY=SecretStr("sk_test_fixture"),
+            TOPIFY_WEBHOOK_SECRET=SecretStr("topify-test-webhook-secret"),
+            TOPIFY_BUSINESS_ID="synthetic-business", TOPIFY_BANK_CODES="20946",
+        ), patch("app.services.topify_deposits.TopifyClient.reserve", return_value={
+            "customer": {"customer_code": customer_code, "email": f"{name}@example.com"},
+            "accounts": [{"provider": "palmpay", "account_number": account_number,
+                          "bank_name": "PalmPay Test", "account_name": "TEST TOPIFY",
+                          "is_active": True, "is_sandbox": True}],
+        }):
+            response = self.client.post("payments/topify/virtual-account/provision", headers=headers)
+        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.json()[0]["account_number"], account_number)
+        with self.session() as db:
+            wallet = db.scalar(select(Wallet).where(Wallet.user_id == user_id))
+        return user_id, headers, customer_code, account_number, wallet.id
+
+    def topify_charge(self, customer_code, account_number, reference=None):
+        token = uuid4().hex
+        return {"reference": reference or "TPY-" + token, "provider_reference": "BANK-" + token,
+                "provider": "palmpay",
+                "amount": 25000, "fee": 500, "currency": "NGN", "status": "success",
+                "customer": {"customer_code": customer_code, "email": "test@example.com"},
+                "virtual_account": {"provider": "palmpay", "account_number": account_number,
+                                    "bank_name": "PalmPay Test"}}
+
+    def test_topify_authoritative_deposit_credit_is_idempotent_and_net_of_fee(self):
+        from pydantic import SecretStr
+        from app.models import TopifyDeposit
+        from app.services.topify import TopifyClient
+
+        user_id, headers, customer_code, account_number, _ = self.topify_user_and_account("topify-credit")
+        charge = self.topify_charge(customer_code, account_number)
+        with patch("app.core.config.settings.TOPIFY_SANDBOX_ENABLED", True), \
+             patch("app.core.config.settings.TOPIFY_WEBHOOK_SECRET", SecretStr("topify-test-webhook-secret")), \
+             patch("app.core.config.settings.TOPIFY_TEST_WALLET_CREDIT_ENABLED", True), \
+             patch("app.core.config.settings.ALPA_HOSTED_SECURITY", False), \
+             patch.object(TopifyClient, "verify", return_value={
+                 "reference": charge["reference"], "amount": 25000, "fee": 500, "status": "success",
+             }):
+            first = self.topify_notify(charge)
+            duplicate = self.topify_notify(charge)
+            reconciled = self.client.post(
+                f"admin/payments/topify/events/{charge['reference']}/verify", headers=self.admin_headers,
+            )
+            repeated = self.client.post(
+                f"admin/payments/topify/events/{charge['reference']}/verify", headers=self.admin_headers,
+            )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(duplicate.status_code, 200, duplicate.text)
+        self.assertEqual(reconciled.json()["status"], "credited", reconciled.text)
+        self.assertEqual(repeated.json()["status"], "credited")
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "245.00")
+        self.assertEqual(len(self.client.get("wallet/transactions", headers=headers).json()), 1)
+        with self.session() as db:
+            deposit = db.get(TopifyDeposit, charge["reference"])
+            self.assertEqual(deposit.status, "credited")
+            self.assertIsNotNone(deposit.transaction_id)
+
+    def test_topify_invalid_signature_unknown_account_and_amount_mismatch_are_never_credited(self):
+        from pydantic import SecretStr
+        from app.services.topify import TopifyClient
+
+        _, headers, customer_code, account_number, _ = self.topify_user_and_account("topify-review")
+        unknown = self.topify_charge(customer_code, "0000000000")
+        mismatched = self.topify_charge(customer_code, account_number)
+        with patch("app.core.config.settings.TOPIFY_SANDBOX_ENABLED", True), \
+             patch("app.core.config.settings.TOPIFY_WEBHOOK_SECRET", SecretStr("topify-test-webhook-secret")), \
+             patch("app.core.config.settings.TOPIFY_TEST_WALLET_CREDIT_ENABLED", True), \
+             patch("app.core.config.settings.ALPA_HOSTED_SECURITY", False):
+            self.assertEqual(self.topify_notify(unknown, valid=False).status_code, 401)
+            self.assertEqual(self.topify_notify(unknown).status_code, 200)
+            with patch.object(TopifyClient, "verify", return_value={
+                "reference": unknown["reference"], "amount": unknown["amount"],
+                "fee": unknown["fee"], "status": "success",
+            }):
+                self.assertEqual(self.client.post(
+                    f"admin/payments/topify/events/{unknown['reference']}/verify", headers=self.admin_headers,
+                ).json()["status"], "unknown_account")
+            self.assertEqual(self.topify_notify(mismatched).status_code, 200)
+            with patch.object(TopifyClient, "verify", return_value={
+                "reference": mismatched["reference"], "amount": mismatched["amount"] + 1,
+                "fee": mismatched["fee"], "status": "success",
+            }):
+                self.assertEqual(self.client.post(
+                    f"admin/payments/topify/events/{mismatched['reference']}/verify", headers=self.admin_headers,
+                ).json()["status"], "review_required")
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "0.00")
+
+    def test_topify_concurrent_reconciliation_posts_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from pydantic import SecretStr
+        from app.services.topify import TopifyClient
+
+        _, headers, customer_code, account_number, _ = self.topify_user_and_account("topify-concurrent")
+        charge = self.topify_charge(customer_code, account_number)
+        with patch("app.core.config.settings.TOPIFY_SANDBOX_ENABLED", True), \
+             patch("app.core.config.settings.TOPIFY_WEBHOOK_SECRET", SecretStr("topify-test-webhook-secret")), \
+             patch("app.core.config.settings.TOPIFY_TEST_WALLET_CREDIT_ENABLED", True), \
+             patch("app.core.config.settings.ALPA_HOSTED_SECURITY", False), \
+             patch.object(TopifyClient, "verify", return_value={
+                 "reference": charge["reference"], "amount": charge["amount"],
+                 "fee": charge["fee"], "status": "success",
+             }):
+            self.assertEqual(self.topify_notify(charge).status_code, 200)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(lambda _: self.client.post(
+                    f"admin/payments/topify/events/{charge['reference']}/verify", headers=self.admin_headers,
+                ), range(2)))
+        self.assertEqual([response.status_code for response in responses], [200, 200])
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "245.00")
+        self.assertEqual(len(self.client.get("wallet/transactions", headers=headers).json()), 1)
+
     def test_independent_verification_and_bank_management(self):
+        self.paystack_transport()
         self.withdrawal_transport()
         user_id, customer, _ = self.customer("independent-verification")
         status = self.client.get("auth/capabilities", headers=customer).json()
         self.assertEqual(status["crypto_verification_status"], "not_started")
-        self.assertEqual(status["ngn_wallet_status"], "review_required")
+        self.assertEqual(status["ngn_wallet_status"], "eligible")
+        self.assertTrue(status["ngn_wallet_eligible"])
         self.assertTrue(status["bank_account_management_eligible"])
         self.assertFalse(status["email_verified"])
         self.assertEqual(self.client.get("wallet", headers=customer).status_code, 200)
@@ -734,7 +897,7 @@ class Phase2Tests(unittest.TestCase):
         }).status_code, (401, 403))
         beneficiary = self.add_fixture_beneficiary(customer)
         self.assertTrue(beneficiary["id"])
-        self.assertEqual(self.initialize_paystack(customer).status_code, 403)
+        self.assertEqual(self.initialize_paystack(customer).status_code, 200)
         self.review_ngn(user_id)
         status = self.client.get("auth/capabilities", headers=customer).json()
         self.assertEqual(status, self.client.get(
@@ -763,16 +926,16 @@ class Phase2Tests(unittest.TestCase):
         transport.assert_not_called()
         with self.session() as db:
             self.assertIsNone(db.get(PaystackCustomer, (user_id, "live")))
-        self.assertEqual(self.initialize_paystack(headers).status_code, 403)
+        self.assertEqual(self.initialize_paystack(headers).status_code, 200)
         self.set_kyc(user_id, "approved", "sandbox")
-        self.assertEqual(self.initialize_paystack(headers).status_code, 403)
+        self.assertEqual(self.initialize_paystack(headers).status_code, 200)
         self.set_kyc(user_id, "approved")
-        self.assertEqual(self.initialize_paystack(headers).status_code, 403)
+        self.assertEqual(self.initialize_paystack(headers).status_code, 200)
         self.review_ngn(user_id)
         with patch("app.core.config.settings.PAYSTACK_LIVE_ENABLED", False):
             self.assertEqual(self.initialize_paystack(headers).status_code, 503)
-        self.assertEqual(self.initialize_paystack(headers, amount=1).status_code, 422)
-        transport.assert_not_called()
+        self.assertEqual(self.initialize_paystack(headers, amount=1).status_code, 409)
+        self.assertTrue(transport.called)
 
         first = self.initialize_paystack(headers)
         self.assertEqual(first.status_code, 200)
@@ -974,6 +1137,23 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             self.assertEqual(self.client.get(f"paystack/deposit/verify/{reference}", headers=headers).json()["status"],
                              "test_verified")
         self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "0.00")
+
+    def test_paystack_sandbox_wallet_credit_is_isolated_idempotent_and_opt_in(self):
+        from pydantic import SecretStr
+        merchant, _ = self.paystack_transport()
+        _, headers, _ = self.customer("paystack-test-isolated-credit", ngn=True)
+        merchant["mode"] = "test"
+        with patch("app.core.config.settings.PAYSTACK_SECRET_KEY", SecretStr("sk_test_fixture")), \
+             patch("app.core.config.settings.PAYSTACK_TEST_WALLET_CREDIT_ENABLED", True), \
+             patch("app.core.config.settings.ALPA_HOSTED_SECURITY", False):
+            reference = self.initialize_paystack(headers, key="test-credit", amount=25000).json()["reference"]
+            first = self.client.get(f"paystack/deposit/verify/{reference}", headers=headers)
+            second = self.client.get(f"paystack/deposit/verify/{reference}", headers=headers)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["status"], "test_credited")
+        self.assertEqual(second.json()["status"], "test_credited")
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "250.00")
+        self.assertEqual(len(self.client.get("wallet/transactions", headers=headers).json()), 1)
 
     def test_paystack_dispute_freezes_spending_without_rewriting_ledger(self):
         merchant, _ = self.paystack_transport()
@@ -1187,21 +1367,14 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         from app.models import TransactionPinAttempts
         merchant, _ = self.withdrawal_transport()
         user_id, headers, legacy = self.customer("withdraw-pin")
-        beneficiary = {"id": str(uuid4())}
-        self.assertEqual(self.withdraw_fixture(headers, beneficiary).status_code, 403)
-        self.set_kyc(user_id, "approved", "sandbox")
-        self.assertEqual(self.withdraw_fixture(headers, beneficiary).status_code, 403)
-        for status in ("expired", "revoked"):
-            self.set_kyc(user_id, status)
-            self.assertEqual(self.withdraw_fixture(headers, beneficiary).status_code, 403)
-        self.review_ngn(user_id)
+        beneficiary = self.add_fixture_beneficiary(headers)
+        self.assertEqual(self.approve_fixture_beneficiary(beneficiary).status_code, 200)
+        self.fund_fixture_wallet(user_id)
+        self.set_kyc(user_id, "rejected")
+        self.assertTrue(self.client.get("auth/capabilities", headers=headers).json()["ngn_wallet_eligible"])
         for _ in range(4):
             self.assertEqual(self.withdraw_fixture(headers, beneficiary, pin="1111").status_code, 401)
-        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=legacy).status_code, 409)
-        with patch("app.core.config.settings.PAYSTACK_WITHDRAWALS_ENABLED", False):
-            self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json={
-                **legacy, "transaction_pin": "1111",
-            }).status_code, 429)
+        self.assertEqual(self.withdraw_fixture(headers, beneficiary, pin="1111").status_code, 429)
         with self.session() as db:
             attempts = db.get(TransactionPinAttempts, user_id)
             self.assertEqual(attempts.failures, 5)
@@ -2105,7 +2278,8 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.assertEqual(rejected.status_code, 401)
         _, unverified, _ = self.customer("utility-wire-unverified")
         _, empty_wallet, _ = self.customer("utility-wire-empty", ngn=True)
-        self.assertEqual(self.client.post("utilities/quote", headers=unverified, json=body).status_code, 403)
+        unverified_quote = self.client.post("utilities/quote", headers=unverified, json=body)
+        self.assertEqual(unverified_quote.status_code, 201, unverified_quote.text)
         empty_quote = self.client.post("utilities/quote", headers=empty_wallet, json=body)
         self.assertEqual(empty_quote.status_code, 201, empty_quote.text)
         empty_path = f"utilities/purchases/{empty_quote.json()['reference']}/confirm"
@@ -2599,7 +2773,10 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
                                               json={"current_pin": "9876", "pin": "4321"}).status_code, 200)
 
         signed_event = {"event": "charge.success", "data": {
-            "reference": "TXN-fixture", "currency": "NGN", "status": "success", "amount": 100000, "fee": 1000,
+            "reference": "TXN-fixture", "provider_reference": "BANK-fixture", "currency": "NGN",
+            "status": "success", "amount": 100000, "fee": 1000,
+            "customer": {"customer_code": "CUS-fixture"},
+            "virtual_account": {"account_number": "0000001234"},
         }}
         with patch.multiple("app.core.config.settings", TOPIFY_SANDBOX_ENABLED=True,
                             TOPIFY_SECRET_KEY=SecretStr("sk_test_fixture"),
@@ -2611,8 +2788,9 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             for _ in range(2):
                 self.assertEqual(self.client.post(endpoint, content=body, headers={"X-Topify-Signature": signature}).status_code, 200)
             events = self.client.get("admin/payments/topify/events", headers=self.admin_headers).json()
-            self.assertEqual(len(events), 1)
-            self.assertEqual(events[0]["fee_kobo"], 1000)
+            fixture_events = [row for row in events if row["reference"] == "TXN-fixture"]
+            self.assertEqual(len(fixture_events), 1)
+            self.assertEqual(fixture_events[0]["fee_kobo"], 1000)
             self.assertEqual(self.client.get("wallet", headers=new_headers).json()["balance"], "0.00")
 
             def fake_topify(request):
@@ -2627,7 +2805,7 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
                                             business_id="fixture-business", bank_code="30901")["reference"], "TXN-fixture")
             with self.assertRaises(ValueError):
                 client.reserve(email="fixture@example.com", name="Fixture", phone="08000000000",
-                               business_id="fixture-business", bank_code="20946")
+                               business_id="fixture-business", bank_code="20946", identity_type="bvn")
 
 
     def test_support_chat_persistence_ownership_assignment_and_idempotency(self):
@@ -2785,6 +2963,88 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.assertIsNotNone(preserved)
         self.assertTrue(preserved.provider_available)
         self.assertEqual(preserved.provider_cost_kobo, 12000)
+
+
+    def _new_unverified_ngn_customer(self):
+        from app.auth.security import create_access_token
+        from app.models import User, Wallet
+
+        user_id = uuid4()
+        with self.session.begin() as db:
+            user = User(id=user_id, email=f"ngn-policy-{user_id}@example.test",
+                        password_hash="test-only-hash", is_active=True, is_verified=False)
+            db.add(user)
+            db.flush()
+            db.add(Wallet(user_id=user_id, balance=Decimal("0.00")))
+        return user_id, {"Authorization": "Bearer " + create_access_token(str(user_id))}
+
+    def test_zz_ngn_wallet_eligibility_is_independent_from_crypto_kyc_by_default(self):
+        from app.auth.ngn import has_ngn_eligibility
+
+        user_id, customer = self._new_unverified_ngn_customer()
+        with patch("app.core.config.settings.NGN_BYTID_REQUIRED", False):
+            with self.session() as db:
+                self.assertTrue(has_ngn_eligibility(db, user_id))
+            wallet = self.client.get("wallet", headers=customer)
+            self.assertEqual(wallet.status_code, 200, wallet.text)
+            capability = self.client.get("auth/capabilities", headers=customer)
+            self.assertEqual(capability.status_code, 200, capability.text)
+            self.assertTrue(capability.json()["ngn_wallet_eligible"])
+            self.assertEqual(capability.json()["ngn_wallet_status"], "eligible")
+            self.assertFalse(capability.json()["crypto_trading_eligible"])
+
+    def test_zz_optional_ngn_bytid_policy_is_audited_and_crypto_stays_protected(self):
+        from app.models.admin_audit_log import AdminAuditLog
+        from app.models.ngn_policy import NgnVerificationPolicy
+
+        user_id, customer = self._new_unverified_ngn_customer()
+        route = "admin/settings/ngn-verification-policy"
+        enabled = self.client.patch(route, headers=self.admin_headers, json={"require_bytid": True})
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+        self.assertTrue(enabled.json()["ngn_bytid_required"])
+        with self.session() as db:
+            policy = db.get(NgnVerificationPolicy, 1)
+            audit = db.scalar(select(AdminAuditLog).where(
+                AdminAuditLog.action == "ngn_bytid_requirement_updated",
+                AdminAuditLog.resource_id == "ngn_bytid_required",
+            ).order_by(AdminAuditLog.created_at.desc()))
+        self.assertTrue(policy.require_bytid)
+        self.assertIsNotNone(audit)
+        self.assertTrue(audit.extra_data["current"])
+        capability = self.client.get("auth/capabilities", headers=customer)
+        self.assertFalse(capability.json()["ngn_wallet_eligible"])
+        self.assertEqual(capability.json()["ngn_wallet_status"], "verification_required")
+        crypto = self.client.post("changenow/validate-address", headers=customer, json={
+            "currency": "BTC", "network": "BTC", "address": "bc1qexample",
+        })
+        self.assertEqual(crypto.status_code, 403, crypto.text)
+        disabled = self.client.patch(route, headers=self.admin_headers, json={"require_bytid": False})
+        self.assertEqual(disabled.status_code, 200, disabled.text)
+        self.assertFalse(disabled.json()["ngn_bytid_required"])
+
+    def test_zz_explicit_ngn_revocation_still_blocks_when_bytid_is_optional(self):
+        user_id, customer = self._new_unverified_ngn_customer()
+        decision = self.client.post(
+            f"admin/users/{user_id}/ngn-eligibility", headers=self.admin_headers,
+            json={"approved": False, "evidence_reference": "compliance.review.2026"},
+        )
+        self.assertEqual(decision.status_code, 200, decision.text)
+        response = self.client.get("auth/capabilities", headers=customer)
+        self.assertFalse(response.json()["ngn_wallet_eligible"])
+        self.assertEqual(response.json()["ngn_wallet_status"], "restricted")
+
+    def test_zz_unverified_ngn_customer_can_complete_independent_beneficiary_review(self):
+        _, headers = self._new_unverified_ngn_customer()
+        self.withdrawal_transport()
+        beneficiary = self.add_fixture_beneficiary(headers)
+        self.assertEqual(beneficiary["status"], "pending_review")
+        result = self.approve_fixture_beneficiary(beneficiary)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["status"], "verified")
+        quote = self.quote_fixture(headers, result.json()).json()
+        self.assertTrue(quote["beneficiary_eligible"])
+        self.assertNotIn("beneficiary_ineligible", quote["unavailable_reasons"])
+        self.assertIn("pin_required", quote["unavailable_reasons"])
 
 
 if __name__ == "__main__":

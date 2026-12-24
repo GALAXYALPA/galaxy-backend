@@ -29,6 +29,11 @@ def hosted_settings(**overrides):
 
 
 class DeploymentModeTests(unittest.TestCase):
+    def test_hosted_startup_rejects_sandbox_wallet_credit_flag(self):
+        config = hosted_settings(PAYSTACK_TEST_WALLET_CREDIT_ENABLED=True)
+        with self.assertRaisesRegex(RuntimeError, "test-mode wallet credits"):
+            validate_hosted(config)
+
     def test_hosted_security_is_mandatory(self):
         config = hosted_settings(ALPA_HOSTED_SECURITY=False)
         with self.assertRaisesRegex(RuntimeError, "ALPA_HOSTED_SECURITY"):

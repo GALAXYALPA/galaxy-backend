@@ -16,6 +16,8 @@ from app.models.password_reset_token import PasswordResetToken
 from app.models.admin import Admin
 from app.models.admin_audit_log import AdminAuditLog
 from app.models.withdrawal_bank_account import WithdrawalBankAccount
+from app.models.topify import TopifyDeposit, TopifyVirtualAccount
+from app.models.ngn_policy import NgnVerificationPolicy
 
 
 __all__ = [
@@ -41,4 +43,7 @@ __all__ = [
     "Admin",
     "AdminAuditLog",
     "WithdrawalBankAccount",
+    "TopifyDeposit",
+    "TopifyVirtualAccount",
+    "NgnVerificationPolicy",
 ]

@@ -1,10 +1,85 @@
+import hashlib
+import hmac
 import unittest
 from unittest.mock import patch
 
+import httpx
 from pydantic import SecretStr
 
 
 class PaymentStatusTests(unittest.TestCase):
+    def test_paystack_read_only_probe_checks_only_sandbox_bank_directory(self):
+        from app.paystack.client import connectivity_probe
+
+        seen = []
+        def handle(request):
+            seen.append(request)
+            return httpx.Response(200, json={"status": True, "data": []})
+
+        with patch("app.core.config.settings.PAYSTACK_SECRET_KEY", SecretStr("sk_test_synthetic")), \
+             patch("app.core.config.settings.PAYSTACK_BASE_URL", "https://api.paystack.co"):
+            result = connectivity_probe(httpx.MockTransport(handle))
+        self.assertEqual(result["connectivity"], "reachable")
+        self.assertEqual(result["credential_acceptance"], "accepted")
+        self.assertEqual(seen[0].method, "GET")
+        self.assertEqual(seen[0].url.path, "/bank")
+        self.assertNotIn("sk_test_synthetic", repr(result))
+
+    def test_topify_webhook_signature_uses_raw_body_hmac_sha512(self):
+        from app.services.topify import valid_signature
+
+        body = b'{"event":"charge.success","data":{"reference":"test-ref"}}'
+        secret = "synthetic-topify-webhook-secret"
+        signature = hmac.new(secret.encode(), body, hashlib.sha512).hexdigest()
+        with patch("app.core.config.settings.TOPIFY_WEBHOOK_SECRET", SecretStr(secret)):
+            self.assertTrue(valid_signature(body, signature))
+            self.assertFalse(valid_signature(body + b" ", signature))
+            self.assertFalse(valid_signature(body, "0" * 128))
+
+    def test_topify_documented_virtual_account_identity_fields_are_optional(self):
+        from app.services.topify import TopifyClient
+
+        captured = {}
+        def handle(request):
+            captured.update(__import__("json").loads(request.content))
+            return httpx.Response(200, json={"status": True, "data": {"accounts": []}})
+
+        transport = httpx.MockTransport(handle)
+        with patch("app.core.config.settings.TOPIFY_SANDBOX_ENABLED", True), \
+             patch("app.core.config.settings.TOPIFY_SECRET_KEY", SecretStr("sk_test_synthetic")):
+            TopifyClient(transport).reserve(
+                email="customer@example.test", name="Test Customer", phone="08000000000",
+                business_id="synthetic-business", bank_code="20946",
+            )
+        self.assertEqual(captured["bankCode"], ["20946"])
+        self.assertNotIn("identity_document_type", captured)
+        self.assertNotIn("identity_number", captured)
+
+    def test_topify_reserve_rejects_partial_customer_identity(self):
+        from app.services.topify import TopifyClient
+
+        with self.assertRaises(ValueError):
+            TopifyClient().reserve(
+                email="customer@example.test", name="Test Customer", phone="08000000000",
+                business_id="synthetic-business", bank_code="30901", identity_type="bvn",
+            )
+
+    def test_topify_read_only_probe_never_claims_merchant_entitlement(self):
+        from app.services.topify import TopifyClient
+
+        requested = []
+        def handle(request):
+            requested.append((request.method, str(request.url)))
+            return httpx.Response(404, json={"status": False, "message": "not found"})
+
+        with patch("app.core.config.settings.TOPIFY_SANDBOX_ENABLED", True), \
+             patch("app.core.config.settings.TOPIFY_SECRET_KEY", SecretStr("sk_test_synthetic")):
+            result = TopifyClient(httpx.MockTransport(handle)).connectivity_probe()
+        self.assertEqual(result["connectivity"], "reachable")
+        self.assertEqual(requested[0][0], "GET")
+        self.assertIn("READONLY-CONNECTIVITY-PROBE", requested[0][1])
+        self.assertNotIn("merchant_entitlement", result)
+
     def test_provider_status_is_safe_and_does_not_claim_connectivity_or_entitlement(self):
         from app.api.v1.routes.payment_capabilities import safe_provider_status
         from app.core.config import settings

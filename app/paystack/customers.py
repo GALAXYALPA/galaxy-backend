@@ -38,7 +38,7 @@ def customer_record(db: Session, user: User, *, reconcile: bool = False) -> Pays
             db.rollback()
             raise HTTPException(409, "Paystack customer mapping conflicts with another request.") from None
         if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
-            raise HTTPException(403, "Independent NGN wallet verification is required.")
+            raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
         profile = {
             field: getattr(user, field) for field in ("first_name", "last_name", "phone")
             if getattr(user, field)
@@ -164,7 +164,7 @@ def assign_account(db: Session, user: User) -> PaystackVirtualAccount:
     # reconciled by lookup; repeatedly clicking assign cannot dispatch a second request.
     db.commit()
     if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     db.refresh(row)
     if row.status != "pending":
         return row

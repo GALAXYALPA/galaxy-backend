@@ -115,17 +115,20 @@ def capabilities(response: Response, user=Depends(get_current_user), db: Session
     response.headers["Cache-Control"] = "no-store"
     current, dedicated = paystack_capabilities()
     eligible = has_ngn_eligibility(db, user.id)
+    from app.services.topify_deposits import sandbox_ready
     return {
         "ngn_eligible": eligible,
         "paystack": {"mode": current, "checkout": bool(current and eligible), "dedicated": dedicated and eligible,
                      "minimum_kobo": settings.PAYSTACK_MIN_KOBO, "maximum_kobo": settings.PAYSTACK_MAX_KOBO,
-                     "reason": paystack_unavailable_reason() if current is None else "ngn_verification_required" if not eligible else None,
+                     "reason": paystack_unavailable_reason() if current is None else "ngn_eligibility_required" if not eligible else None,
                      "dedicated_reason": (paystack_unavailable_reason() if current is None else
-                                          "ngn_verification_required" if not eligible else
+                                          "ngn_eligibility_required" if not eligible else
                                           "dedicated_accounts_disabled" if not settings.PAYSTACK_DVA_ENABLED else
                                           "dedicated_account_bank_not_configured" if not dedicated else
                                           "merchant_entitlement_not_confirmed")},
-        "topify": {"dedicated": False, "reason": safe_provider_status()["topify"]["availability_reason"]},
+        "topify": {"dedicated": False,
+                   "sandbox_provisioning_available": bool(eligible and sandbox_ready()),
+                   "reason": safe_provider_status()["topify"]["availability_reason"]},
     }
 
 
@@ -169,7 +172,42 @@ def provider_status(admin=Depends(require_super_admin), db: Session = Depends(ge
     """)).mappings().one())
     status["topify"]["quarantined_events"] = db.scalar(text("SELECT count(*) FROM topify_events"))
     status["topify"]["last_signed_event_at"] = db.scalar(text("SELECT max(received_at) FROM topify_events"))
+    status["topify"]["deposits"] = dict(db.execute(text("""
+        SELECT count(*) FILTER (WHERE status IN ('pending_verification','unknown_account','verified_hold')) AS pending,
+               count(*) FILTER (WHERE status='credited') AS credited,
+               count(*) FILTER (WHERE status IN ('failed','review_required')) AS failed
+        FROM topify_deposits
+    """)).mappings().one())
     return status
+
+
+@router.post("/admin/payments/probe")
+def probe_providers(request: Request, admin=Depends(require_super_admin), db: Session = Depends(get_db)):
+    """Perform explicitly requested, read-only sandbox connectivity checks.
+
+    This endpoint deliberately excludes live keys and never reports provider
+    response bodies. A reachable API does not prove merchant entitlement.
+    """
+    from app.paystack.client import connectivity_probe as paystack_probe
+    from app.services.topify import TopifyClient
+    from app.services.admin_audit import create_admin_audit_log
+
+    paystack_result = paystack_probe()
+    topify_result = TopifyClient().connectivity_probe()
+
+    create_admin_audit_log(
+        db, admin, "read_only_provider_probe", "payment_providers", "paystack,topify",
+        request=request, extra_data={
+            "paystack_connectivity": paystack_result["connectivity"],
+            "topify_connectivity": topify_result["connectivity"],
+        },
+    )
+    db.commit()
+    return {
+        "paystack": {**paystack_result, "merchant_entitlement": "not_confirmed"},
+        "topify": {**topify_result, "merchant_entitlement": "not_confirmed"},
+        "live_operations_enabled": False,
+    }
 
 
 @router.post("/payments/deposit-accounts/provision", status_code=202)
@@ -180,7 +218,7 @@ def provision(user=Depends(get_current_user), db: Session = Depends(get_db)):
     if not dedicated:
         raise HTTPException(503, "Paystack dedicated accounts are unavailable.")
     if not has_ngn_eligibility(db, user.id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     queue_account(db, user.id, current)
     db.commit()
     return {"status": "queued"}

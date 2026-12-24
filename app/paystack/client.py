@@ -31,6 +31,34 @@ def enabled() -> str:
     return current
 
 
+def connectivity_probe(transport=None) -> dict:
+    """Read-only sandbox connectivity check; never creates payment resources."""
+    key = settings.PAYSTACK_SECRET_KEY.get_secret_value()
+    if not key.startswith("sk_test_"):
+        return {"connectivity": "not_probed", "credential_acceptance": "test_credentials_unavailable"}
+    if settings.PAYSTACK_BASE_URL.rstrip("/") != "https://api.paystack.co":
+        return {"connectivity": "not_probed", "credential_acceptance": "provider_origin_invalid"}
+    try:
+        with httpx.Client(timeout=httpx.Timeout(8, connect=3), follow_redirects=False,
+                          trust_env=False, transport=transport) as client:
+            response = client.get(
+                "https://api.paystack.co/bank?country=nigeria&perPage=1",
+                headers={"Authorization": "Bearer " + key},
+            )
+        if 200 <= response.status_code < 300:
+            payload = response.json()
+            accepted = isinstance(payload, dict) and payload.get("status") is True
+            return {"connectivity": "reachable",
+                    "credential_acceptance": "accepted" if accepted else "not_confirmed"}
+        if 400 <= response.status_code < 500:
+            return {"connectivity": "reachable",
+                    "credential_acceptance": "rejected_or_unentitled" if response.status_code in (401, 403)
+                    else "not_confirmed"}
+    except (httpx.HTTPError, ValueError):
+        pass
+    return {"connectivity": "unavailable", "credential_acceptance": "not_confirmed"}
+
+
 def api(method: str, path: str, *, missing_ok: bool = False, envelope: bool = False, invalid_account: bool = False, **kwargs):
     enabled()
     if settings.PAYSTACK_BASE_URL.rstrip("/") != "https://api.paystack.co":

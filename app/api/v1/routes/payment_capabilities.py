@@ -120,9 +120,9 @@ def capabilities(response: Response, user=Depends(get_current_user), db: Session
         "ngn_eligible": eligible,
         "paystack": {"mode": current, "checkout": bool(current and eligible), "dedicated": dedicated and eligible,
                      "minimum_kobo": settings.PAYSTACK_MIN_KOBO, "maximum_kobo": settings.PAYSTACK_MAX_KOBO,
-                     "reason": paystack_unavailable_reason() if current is None else "ngn_verification_required" if not eligible else None,
+                     "reason": paystack_unavailable_reason() if current is None else "ngn_eligibility_required" if not eligible else None,
                      "dedicated_reason": (paystack_unavailable_reason() if current is None else
-                                          "ngn_verification_required" if not eligible else
+                                          "ngn_eligibility_required" if not eligible else
                                           "dedicated_accounts_disabled" if not settings.PAYSTACK_DVA_ENABLED else
                                           "dedicated_account_bank_not_configured" if not dedicated else
                                           "merchant_entitlement_not_confirmed")},
@@ -218,7 +218,7 @@ def provision(user=Depends(get_current_user), db: Session = Depends(get_db)):
     if not dedicated:
         raise HTTPException(503, "Paystack dedicated accounts are unavailable.")
     if not has_ngn_eligibility(db, user.id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     queue_account(db, user.id, current)
     db.commit()
     return {"status": "queued"}

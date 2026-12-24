@@ -70,7 +70,7 @@ def initialize(db: Session, user: User, key: str, kobo: int, channels: list[str]
         db.add(row)
         db.commit()
         if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
-            raise HTTPException(403, "Independent NGN wallet verification is required.")
+            raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
         db.refresh(row)
         if row.checkout_url or row.status != "pending":
             return row

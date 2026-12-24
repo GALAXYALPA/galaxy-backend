@@ -105,7 +105,7 @@ class Phase2Tests(unittest.TestCase):
         # Issue a fresh persisted test session per test so long runs exercise
         # application behavior rather than failing later with expired auth.
         from app.auth.sessions import issue_session
-        from app.models import Admin
+        from app.models import Admin, NgnVerificationPolicy
 
         with self.session() as db:
             admin = db.scalar(select(Admin).where(Admin.email == "compliance@example.com"))
@@ -113,6 +113,12 @@ class Phase2Tests(unittest.TestCase):
                 self.fail("The isolated support test administrator is missing.")
             token = issue_session(db, admin.id, "admin")
         self.admin_headers = {"Authorization": "Bearer " + token}
+        # Keep this optional persisted policy from leaking between test cases,
+        # including when an assertion fails before a test can restore it.
+        with self.session.begin() as db:
+            policy = db.get(NgnVerificationPolicy, 1)
+            if policy is not None:
+                policy.require_bytid = False
 
     def test_zz_price_versions_are_authorized_immutable_and_used_by_quotes(self):
         from sqlalchemy import text
@@ -291,7 +297,7 @@ class Phase2Tests(unittest.TestCase):
         headers = self.login("legacy@example.com", "legacy-test-password")
         wallet = self.client.get("wallet", headers=headers).json()
         self.assertEqual(wallet["balance"], "25.00")
-        self.assertIsNone(wallet["account_number"])
+        self.assertEqual(wallet["account_number"], "0123456789")
         history = self.client.get("wallet/transactions", headers=headers).json()
         self.assertEqual([item["reference"] for item in history], ["legacy-payment"])
 
@@ -307,7 +313,13 @@ class Phase2Tests(unittest.TestCase):
         response = self.client.get("monnify/deposits", headers=headers)
         self.assertEqual(sum(item["status"] == "held" for item in response.json()), 1)
         self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "25.00")
-        self.assertEqual(self.client.post("monnify/deposits/legacy-hold/release", headers=headers).status_code, 403)
+        with patch("app.monnify.deposits.MonnifyClient.get", return_value={
+            "requestSuccessful": True, "responseBody": payment,
+        }):
+            released = self.client.post("monnify/deposits/legacy-hold/release", headers=headers)
+        self.assertEqual(released.status_code, 200, released.text)
+        self.assertEqual(released.json()["status"], "released")
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "40.00")
 
         from sqlalchemy.exc import DBAPIError
         with self.assertRaisesRegex(DBAPIError, "Cannot downgrade while Monnify deposit records exist"):
@@ -409,7 +421,7 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(self.notify_monnify(payment).json()["status"], "reversed")
         self.assertEqual(self.client.get("wallet", headers=owner).json()["balance"], "0.00")
 
-    def test_rejected_expired_revoked_and_sandbox_kyc_block_initiation(self):
+    def test_rejected_expired_revoked_and_sandbox_kyc_only_blocks_crypto_initiation(self):
         exchange = {"from_currency": "btc", "to_currency": "eth", "from_amount": "0.01", "address": "test-destination"}
         for status, environment in (("rejected", "live"), ("expired", "live"), ("approved", "sandbox"), ("approved", "live")):
             name = f"gate-{status}-{environment}"
@@ -425,11 +437,19 @@ class Phase2Tests(unittest.TestCase):
             for mode in (("live", "sandbox") if environment == "sandbox" else ("live",)):
                 with self.subTest(kyc=status, environment=environment, mode=mode):
                     with patch("app.bytid.settings.BYTID_ENVIRONMENT", mode):
-                        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 403)
+                        capabilities = self.client.get("auth/capabilities", headers=headers).json()
+                        self.assertTrue(capabilities["ngn_wallet_eligible"])
+                        self.assertFalse(capabilities["crypto_trading_eligible"])
                         self.assertEqual(self.client.post("changenow/exchanges", headers=headers, json=exchange).status_code, 403)
-                        payment = self.monnify_payment(f"{name}-deposit", name)
+                        reference = f"{name}-deposit-{mode}"
+                        payment = self.monnify_payment(reference, name)
                         self.assertEqual(self.notify_monnify(payment).json()["status"], "held")
-                        self.assertEqual(self.client.post(f"monnify/deposits/{name}-deposit/release", headers=headers).status_code, 403)
+                        with patch("app.monnify.deposits.MonnifyClient.get", return_value={
+                            "requestSuccessful": True, "responseBody": payment,
+                        }):
+                            released = self.client.post(f"monnify/deposits/{reference}/release", headers=headers)
+                        self.assertEqual(released.status_code, 200, released.text)
+                        self.assertEqual(released.json()["status"], "released")
                         self.assertEqual(self.client.get("wallet/transactions", headers=headers).status_code, 200)
     def test_changenow_callbacks_use_only_authenticated_provider_data(self):
         from app.models import CryptoExchange
@@ -537,7 +557,7 @@ class Phase2Tests(unittest.TestCase):
 
         self.assertEqual(self.client.get("kyc", headers=headers).json()["status"], "not_started")
         self.assertIn(self.client.post("kyc/submit").status_code, (401, 403))
-        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 403)
+        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 401)
         self.assertEqual(self.client.post("changenow/exchanges", headers=headers, json=exchange).status_code, 403)
 
         results = {}
@@ -597,7 +617,7 @@ class Phase2Tests(unittest.TestCase):
             self.assertEqual({item.status for item in attempts}, {"approved", "rejected"})
             self.assertTrue(all(item.verification_url is None for item in attempts))
 
-        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 403)
+        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 401)
         self.review_ngn(user_id)
         self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=withdrawal).status_code, 401)
         withdrawal["transaction_pin"] = "1234"
@@ -860,11 +880,13 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(len(self.client.get("wallet/transactions", headers=headers).json()), 1)
 
     def test_independent_verification_and_bank_management(self):
+        self.paystack_transport()
         self.withdrawal_transport()
         user_id, customer, _ = self.customer("independent-verification")
         status = self.client.get("auth/capabilities", headers=customer).json()
         self.assertEqual(status["crypto_verification_status"], "not_started")
-        self.assertEqual(status["ngn_wallet_status"], "review_required")
+        self.assertEqual(status["ngn_wallet_status"], "eligible")
+        self.assertTrue(status["ngn_wallet_eligible"])
         self.assertTrue(status["bank_account_management_eligible"])
         self.assertFalse(status["email_verified"])
         self.assertEqual(self.client.get("wallet", headers=customer).status_code, 200)
@@ -875,7 +897,7 @@ class Phase2Tests(unittest.TestCase):
         }).status_code, (401, 403))
         beneficiary = self.add_fixture_beneficiary(customer)
         self.assertTrue(beneficiary["id"])
-        self.assertEqual(self.initialize_paystack(customer).status_code, 403)
+        self.assertEqual(self.initialize_paystack(customer).status_code, 200)
         self.review_ngn(user_id)
         status = self.client.get("auth/capabilities", headers=customer).json()
         self.assertEqual(status, self.client.get(
@@ -904,16 +926,16 @@ class Phase2Tests(unittest.TestCase):
         transport.assert_not_called()
         with self.session() as db:
             self.assertIsNone(db.get(PaystackCustomer, (user_id, "live")))
-        self.assertEqual(self.initialize_paystack(headers).status_code, 403)
+        self.assertEqual(self.initialize_paystack(headers).status_code, 200)
         self.set_kyc(user_id, "approved", "sandbox")
-        self.assertEqual(self.initialize_paystack(headers).status_code, 403)
+        self.assertEqual(self.initialize_paystack(headers).status_code, 200)
         self.set_kyc(user_id, "approved")
-        self.assertEqual(self.initialize_paystack(headers).status_code, 403)
+        self.assertEqual(self.initialize_paystack(headers).status_code, 200)
         self.review_ngn(user_id)
         with patch("app.core.config.settings.PAYSTACK_LIVE_ENABLED", False):
             self.assertEqual(self.initialize_paystack(headers).status_code, 503)
-        self.assertEqual(self.initialize_paystack(headers, amount=1).status_code, 422)
-        transport.assert_not_called()
+        self.assertEqual(self.initialize_paystack(headers, amount=1).status_code, 409)
+        self.assertTrue(transport.called)
 
         first = self.initialize_paystack(headers)
         self.assertEqual(first.status_code, 200)
@@ -1345,21 +1367,14 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         from app.models import TransactionPinAttempts
         merchant, _ = self.withdrawal_transport()
         user_id, headers, legacy = self.customer("withdraw-pin")
-        beneficiary = {"id": str(uuid4())}
-        self.assertEqual(self.withdraw_fixture(headers, beneficiary).status_code, 403)
-        self.set_kyc(user_id, "approved", "sandbox")
-        self.assertEqual(self.withdraw_fixture(headers, beneficiary).status_code, 403)
-        for status in ("expired", "revoked"):
-            self.set_kyc(user_id, status)
-            self.assertEqual(self.withdraw_fixture(headers, beneficiary).status_code, 403)
-        self.review_ngn(user_id)
+        beneficiary = self.add_fixture_beneficiary(headers)
+        self.assertEqual(self.approve_fixture_beneficiary(beneficiary).status_code, 200)
+        self.fund_fixture_wallet(user_id)
+        self.set_kyc(user_id, "rejected")
+        self.assertTrue(self.client.get("auth/capabilities", headers=headers).json()["ngn_wallet_eligible"])
         for _ in range(4):
             self.assertEqual(self.withdraw_fixture(headers, beneficiary, pin="1111").status_code, 401)
-        self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json=legacy).status_code, 409)
-        with patch("app.core.config.settings.PAYSTACK_WITHDRAWALS_ENABLED", False):
-            self.assertEqual(self.client.post("monnify/withdraw", headers=headers, json={
-                **legacy, "transaction_pin": "1111",
-            }).status_code, 429)
+        self.assertEqual(self.withdraw_fixture(headers, beneficiary, pin="1111").status_code, 429)
         with self.session() as db:
             attempts = db.get(TransactionPinAttempts, user_id)
             self.assertEqual(attempts.failures, 5)
@@ -2263,7 +2278,8 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.assertEqual(rejected.status_code, 401)
         _, unverified, _ = self.customer("utility-wire-unverified")
         _, empty_wallet, _ = self.customer("utility-wire-empty", ngn=True)
-        self.assertEqual(self.client.post("utilities/quote", headers=unverified, json=body).status_code, 403)
+        unverified_quote = self.client.post("utilities/quote", headers=unverified, json=body)
+        self.assertEqual(unverified_quote.status_code, 201, unverified_quote.text)
         empty_quote = self.client.post("utilities/quote", headers=empty_wallet, json=body)
         self.assertEqual(empty_quote.status_code, 201, empty_quote.text)
         empty_path = f"utilities/purchases/{empty_quote.json()['reference']}/confirm"
@@ -2947,6 +2963,88 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.assertIsNotNone(preserved)
         self.assertTrue(preserved.provider_available)
         self.assertEqual(preserved.provider_cost_kobo, 12000)
+
+
+    def _new_unverified_ngn_customer(self):
+        from app.auth.security import create_access_token
+        from app.models import User, Wallet
+
+        user_id = uuid4()
+        with self.session.begin() as db:
+            user = User(id=user_id, email=f"ngn-policy-{user_id}@example.test",
+                        password_hash="test-only-hash", is_active=True, is_verified=False)
+            db.add(user)
+            db.flush()
+            db.add(Wallet(user_id=user_id, balance=Decimal("0.00")))
+        return user_id, {"Authorization": "Bearer " + create_access_token(str(user_id))}
+
+    def test_zz_ngn_wallet_eligibility_is_independent_from_crypto_kyc_by_default(self):
+        from app.auth.ngn import has_ngn_eligibility
+
+        user_id, customer = self._new_unverified_ngn_customer()
+        with patch("app.core.config.settings.NGN_BYTID_REQUIRED", False):
+            with self.session() as db:
+                self.assertTrue(has_ngn_eligibility(db, user_id))
+            wallet = self.client.get("wallet", headers=customer)
+            self.assertEqual(wallet.status_code, 200, wallet.text)
+            capability = self.client.get("auth/capabilities", headers=customer)
+            self.assertEqual(capability.status_code, 200, capability.text)
+            self.assertTrue(capability.json()["ngn_wallet_eligible"])
+            self.assertEqual(capability.json()["ngn_wallet_status"], "eligible")
+            self.assertFalse(capability.json()["crypto_trading_eligible"])
+
+    def test_zz_optional_ngn_bytid_policy_is_audited_and_crypto_stays_protected(self):
+        from app.models.admin_audit_log import AdminAuditLog
+        from app.models.ngn_policy import NgnVerificationPolicy
+
+        user_id, customer = self._new_unverified_ngn_customer()
+        route = "admin/settings/ngn-verification-policy"
+        enabled = self.client.patch(route, headers=self.admin_headers, json={"require_bytid": True})
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+        self.assertTrue(enabled.json()["ngn_bytid_required"])
+        with self.session() as db:
+            policy = db.get(NgnVerificationPolicy, 1)
+            audit = db.scalar(select(AdminAuditLog).where(
+                AdminAuditLog.action == "ngn_bytid_requirement_updated",
+                AdminAuditLog.resource_id == "ngn_bytid_required",
+            ).order_by(AdminAuditLog.created_at.desc()))
+        self.assertTrue(policy.require_bytid)
+        self.assertIsNotNone(audit)
+        self.assertTrue(audit.extra_data["current"])
+        capability = self.client.get("auth/capabilities", headers=customer)
+        self.assertFalse(capability.json()["ngn_wallet_eligible"])
+        self.assertEqual(capability.json()["ngn_wallet_status"], "verification_required")
+        crypto = self.client.post("changenow/validate-address", headers=customer, json={
+            "currency": "BTC", "network": "BTC", "address": "bc1qexample",
+        })
+        self.assertEqual(crypto.status_code, 403, crypto.text)
+        disabled = self.client.patch(route, headers=self.admin_headers, json={"require_bytid": False})
+        self.assertEqual(disabled.status_code, 200, disabled.text)
+        self.assertFalse(disabled.json()["ngn_bytid_required"])
+
+    def test_zz_explicit_ngn_revocation_still_blocks_when_bytid_is_optional(self):
+        user_id, customer = self._new_unverified_ngn_customer()
+        decision = self.client.post(
+            f"admin/users/{user_id}/ngn-eligibility", headers=self.admin_headers,
+            json={"approved": False, "evidence_reference": "compliance.review.2026"},
+        )
+        self.assertEqual(decision.status_code, 200, decision.text)
+        response = self.client.get("auth/capabilities", headers=customer)
+        self.assertFalse(response.json()["ngn_wallet_eligible"])
+        self.assertEqual(response.json()["ngn_wallet_status"], "restricted")
+
+    def test_zz_unverified_ngn_customer_can_complete_independent_beneficiary_review(self):
+        _, headers = self._new_unverified_ngn_customer()
+        self.withdrawal_transport()
+        beneficiary = self.add_fixture_beneficiary(headers)
+        self.assertEqual(beneficiary["status"], "pending_review")
+        result = self.approve_fixture_beneficiary(beneficiary)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["status"], "verified")
+        quote = self.quote_fixture(headers, result.json()).json()
+        self.assertTrue(quote["beneficiary_eligible"])
+        self.assertNotIn("beneficiary_ineligible", quote["unavailable_reasons"])
+        self.assertIn("pin_required", quote["unavailable_reasons"])
 
 
 if __name__ == "__main__":

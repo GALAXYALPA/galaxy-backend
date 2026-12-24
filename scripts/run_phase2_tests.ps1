@@ -15,9 +15,17 @@ if ($Container -ne 'alpa-payment-test') { throw 'Refusing test run: only the ded
 
 if ($Suite -eq 'All') {
     Write-Host 'Running the complete suite in isolated unit and PostgreSQL integration processes to prevent cached application settings from leaking between suites.' -ForegroundColor Cyan
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Suite Unit -Container $Container -RepositoryPath $repo -PythonExecutable $PythonExecutable
+    $unitArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+        '-Suite', 'Unit', '-Container', $Container, '-RepositoryPath', $repo)
+    $integrationArguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+        '-Suite', 'Integration', '-Container', $Container, '-RepositoryPath', $repo)
+    if (-not [string]::IsNullOrWhiteSpace($PythonExecutable)) {
+        $unitArguments += @('-PythonExecutable', $PythonExecutable)
+        $integrationArguments += @('-PythonExecutable', $PythonExecutable)
+    }
+    & powershell.exe @unitArguments
     if ($LASTEXITCODE -ne 0) { throw "Backend unit suite failed with exit code $LASTEXITCODE." }
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Suite Integration -Container $Container -RepositoryPath $repo -PythonExecutable $PythonExecutable
+    & powershell.exe @integrationArguments
     if ($LASTEXITCODE -ne 0) { throw "PostgreSQL integration suite failed with exit code $LASTEXITCODE." }
     Write-Host 'Complete backend regression passed: unit and PostgreSQL integration suites both succeeded on separate fresh databases.' -ForegroundColor Green
     exit 0
@@ -31,7 +39,7 @@ $ownedEnvironmentNames = @(
     'BYTID_API_KEY', 'BYTID_WEBHOOK_SECRET', 'LEGACY_OPENING_FIXTURE_ENABLED',
     'MONNIFY_WITHDRAWALS_ENABLED', 'MONNIFY_SECRET_KEY', 'PAYSTACK_PUBLIC_KEY',
     'PHASE2_TEST_PATTERN', 'PHASE2_TEST_NAME', 'PHASE2_TEST_EXCLUDE', 'ALPA_TEST_PROJECT_ROOT',
-    'BIGISUB_CATALOGUE_AUTO_SYNC_ENABLED'
+    'BIGISUB_CATALOGUE_AUTO_SYNC_ENABLED', 'NGN_BYTID_REQUIRED'
 )
 $previousEnvironment = @{}
 foreach ($name in $ownedEnvironmentNames) {
@@ -93,6 +101,7 @@ try {
     $env:TOPIFY_SANDBOX_ENABLED = 'false'
     $env:BIGISUB_CATALOGUE_AUTO_SYNC_ENABLED = 'false'
     $env:TOPIFY_TEST_WALLET_CREDIT_ENABLED = 'false'
+    $env:NGN_BYTID_REQUIRED = 'false'
     $env:PAYSTACK_SECRET_KEY = 'sk_test_synthetic_phase2_only'
     $env:PAYSTACK_PUBLIC_KEY = 'pk_test_synthetic_phase2_only'
     $env:TOPIFY_SECRET_KEY = 'sk_test_synthetic_phase2_only'

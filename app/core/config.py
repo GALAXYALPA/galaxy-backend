@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     ALPA_CORS_ORIGINS: str = ""
     ALPA_TRUSTED_HOSTS: str = ""
     SUPPORT_ATTACHMENTS_ENABLED: bool = False
+    # Optional application-level BytID gate for ordinary NGN wallet services.
+    # Regulatory and provider-specific checks remain enforced independently.
+    NGN_BYTID_REQUIRED: bool = False
 
     DATABASE_URL: str = (
         "postgresql+psycopg2://postgres:postgres@localhost:5432/galaxyalpa"

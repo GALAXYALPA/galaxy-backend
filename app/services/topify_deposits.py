@@ -45,7 +45,7 @@ def provision_accounts(db: Session, user: User) -> list[TopifyVirtualAccount]:
     if not sandbox_ready():
         raise HTTPException(503, "Topify sandbox account provisioning is not configured.")
     if not has_ngn_eligibility(db, user.id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     if not lock_user(db, user.id):
         raise HTTPException(403, "Customer account is inactive.")
     wallet = db.scalar(select(Wallet).where(Wallet.user_id == user.id, Wallet.currency == "NGN"))

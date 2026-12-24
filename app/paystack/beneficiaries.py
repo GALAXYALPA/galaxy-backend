@@ -32,11 +32,15 @@ def get_beneficiary(db: Session, identifier: UUID, user_id: UUID | None = None) 
 
 
 def beneficiary_summary(row: PaystackBeneficiary, approved_attempt: UUID | None) -> dict:
-    ready = bool(approved_attempt and row.ngn_approval_id == approved_attempt and row.recipient_code)
+    ready = bool(
+        row.ownership_review_status == "verified"
+        and row.ngn_approval_id == approved_attempt
+        and row.recipient_code and row.recipient_id is not None
+    )
     return {
         "id": row.id, "bank_code": row.bank_code, "bank_name": row.bank_name,
         "account_last4": row.account_number[-4:], "account_name": row.account_name,
-        "status": "verified" if ready else "pending_review",
+        "status": "verified" if ready else "revoked" if row.ownership_review_status == "revoked" else "pending_review",
     }
 
 
@@ -75,7 +79,7 @@ def bind_recipient(row: PaystackBeneficiary, data, *, expected_code: str | None 
 def approve_beneficiary(db: Session, row: PaystackBeneficiary, confirmed_name: str) -> None:
     withdrawals_enabled()
     if not lock_user(db, row.user_id) or not has_ngn_eligibility(db, row.user_id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     row = get_beneficiary(db, row.id)
     _, verified_name = resolve(row.bank_code, row.account_number)
     if verified_name != confirmed_name:
@@ -91,9 +95,11 @@ def approve_beneficiary(db: Session, row: PaystackBeneficiary, confirmed_name: s
     bind_recipient(row, data, expected_code=row.recipient_code)
     row.account_name = verified_name
     row.ngn_approval_id = ngn_approval(db, row.user_id)
+    row.ownership_review_status = "verified"
 
 
 def eligible_recipient(db: Session, row: PaystackBeneficiary) -> None:
     approval = ngn_approval(db, row.user_id)
-    if not approval or row.ngn_approval_id != approval or not row.recipient_code or row.recipient_id is None:
+    if (row.ownership_review_status != "verified" or row.ngn_approval_id != approval
+            or not row.recipient_code or row.recipient_id is None):
         raise HTTPException(403, "This beneficiary needs ownership approval for the current NGN wallet verification.")

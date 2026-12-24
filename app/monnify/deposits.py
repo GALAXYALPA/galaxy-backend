@@ -125,7 +125,7 @@ def release_deposit(
 
     active = lock_user(db, account.user_id)
     if not compliance and (not active or not has_ngn_eligibility(db, account.user_id)):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     if not compliance and account.status.upper() != "ACTIVE":
         raise HTTPException(409, "The reserved account requires compliance review.")
     if link_historical_credit(db, deposit, account):

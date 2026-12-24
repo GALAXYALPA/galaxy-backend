@@ -92,7 +92,7 @@ def withdrawal_quote(db: Session, user: User, beneficiary_id: UUID, amount: int)
         reasons.append("withdrawals_disabled")
     approved = has_ngn_eligibility(db, user.id)
     if not approved:
-        reasons.append("ngn_verification_required")
+        reasons.append("ngn_eligibility_required")
     beneficiary_eligible = False
     if approved:
         try:
@@ -154,7 +154,7 @@ def reserve(
         return existing
 
     if not has_ngn_eligibility(db, user.id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     terms = withdrawal_terms()
     fee = terms["fee_kobo"]
     if not terms["minimum_kobo"] <= amount <= terms["maximum_kobo"]:
@@ -206,7 +206,7 @@ def lock_withdrawal(db: Session, reference: str) -> PaystackWithdrawal | None:
 
 def preflight(db: Session, row: PaystackWithdrawal, *, verify_destination: bool = False) -> None:
     if not lock_user(db, row.user_id) or not has_ngn_eligibility(db, row.user_id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     beneficiary = get_beneficiary(db, row.beneficiary_id, row.user_id)
     eligible_recipient(db, beneficiary)
     if (beneficiary.recipient_code, beneficiary.recipient_id) != (row.recipient_code, row.recipient_id):

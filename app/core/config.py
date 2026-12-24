@@ -95,6 +95,8 @@ class Settings(BaseSettings):
     BIGISUB_VERIFIED_SERVICES: str = ""
     BIGISUB_MERCHANT_PIN: SecretStr = SecretStr("")
     BIGISUB_VOUCHER_KEY: SecretStr = SecretStr("")
+    BIGISUB_CATALOGUE_AUTO_SYNC_ENABLED: bool = True
+    BIGISUB_CATALOGUE_SYNC_INTERVAL_MINUTES: int = Field(default=30, ge=5, le=1440)
 
     @field_validator("BIGISUB_BASE_URL", mode="before")
     @classmethod

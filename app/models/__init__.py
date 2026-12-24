@@ -1,4 +1,5 @@
 from app.models import accounting
+from app.models.bigisub_catalogue import BigisubCatalogueAlert, BigisubCatalogueProduct, BigisubCatalogueSync
 from app.models.utility_intent import UtilityIntent
 from app.models.finance import FinanceAccount, FinanceEntry, FinanceJournal, FinanceRequest
 from app.models.product_price import ProductPriceVersion
@@ -20,6 +21,9 @@ from app.models.topify import TopifyDeposit, TopifyVirtualAccount
 
 __all__ = [
     "ProductPriceVersion",
+    "BigisubCatalogueProduct",
+    "BigisubCatalogueSync",
+    "BigisubCatalogueAlert",
     "KycAttempt",
     "PaystackBeneficiary",
     "PaystackWithdrawal",

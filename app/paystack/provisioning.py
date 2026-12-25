@@ -6,9 +6,10 @@ from sqlalchemy import text
 
 from app.auth.ngn import has_ngn_eligibility
 from app.core.config import settings
+from app.models.paystack import PaystackVirtualAccount
 from app.models.user import User
 from app.paystack.client import enabled
-from app.paystack.customers import assign_account
+from app.paystack.customers import DVA_CONSENT_VERSION, assign_account
 
 
 def queue_account(db, user_id, mode):
@@ -40,10 +41,13 @@ def work_accounts(db, limit=10):
             break
         try:
             user = db.get(User, job.user_id)
+            existing = db.get(PaystackVirtualAccount, (job.user_id, mode))
             if not has_ngn_eligibility(db, job.user_id):
                 status = "ineligible"
+            elif existing is None or existing.consent_version != DVA_CONSENT_VERSION:
+                status = "consent_required"
             else:
-                account = assign_account(db, user)
+                account = assign_account(db, user, consent_version=DVA_CONSENT_VERSION)
                 status = account.status if account.status in {"pending", "active", "failed"} else "failed"
         except HTTPException as exc:
             db.rollback()

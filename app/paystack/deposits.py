@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -46,6 +46,10 @@ def summary(row: PaystackDeposit, *, checkout: bool = False) -> dict:
 
 def initialize(db: Session, user: User, key: str, kobo: int, channels: list[str]) -> PaystackDeposit:
     current = enabled()
+    # Serialize requests by customer before checking idempotency. This closes
+    # the race where two concurrent submissions could both create a local row.
+    if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     wallet = ngn_wallet(db, user.id)
     if wallet.status.lower() != "active":
         raise HTTPException(409, "NGN wallet is inactive.")
@@ -61,6 +65,15 @@ def initialize(db: Session, user: User, key: str, kobo: int, channels: list[str]
     if row is None:
         if not settings.PAYSTACK_MIN_KOBO <= kobo <= settings.PAYSTACK_MAX_KOBO:
             raise HTTPException(422, "Deposit amount is outside the configured limits.")
+        _reconcile_customer_pending(db, user.id, current)
+        # Reconciliation commits each independently verified payment. Those
+        # commits release the customer row lock, so reacquire it before creating
+        # a fresh intent and revalidate the wallet under the serialized lock.
+        if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
+            raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
+        wallet = ngn_wallet(db, user.id)
+        if wallet.status.lower() != "active":
+            raise HTTPException(409, "NGN wallet is inactive.")
         customer = customer_record(db, user)
         row = PaystackDeposit(
             reference="ALPA-" + uuid4().hex, user_id=user.id, wallet_id=wallet.id, mode=current,
@@ -93,6 +106,32 @@ def initialize(db: Session, user: User, key: str, kobo: int, channels: list[str]
         raise HTTPException(502, "Paystack did not return a matching checkout link.")
     row.checkout_url = url
     return row
+
+
+def _reconcile_customer_pending(db: Session, user_id: UUID, current: str) -> None:
+    """Verify old unfinished customer attempts before creating a fresh intent.
+
+    Unknown provider outcomes are retained for the durable reconciliation
+    worker and do not block a new deliberate payment. Successful older attempts
+    are finalized here before the new reference is created.
+    """
+    references = db.scalars(select(PaystackDeposit.reference).where(
+        PaystackDeposit.user_id == user_id,
+        PaystackDeposit.mode == current,
+        PaystackDeposit.source == "checkout",
+        PaystackDeposit.status == "pending",
+    ).order_by(PaystackDeposit.created_at.asc(), PaystackDeposit.reference.asc())
+      .limit(settings.PAYSTACK_DEPOSIT_RECONCILE_BATCH)).all()
+    for reference in references:
+        try:
+            finalize(db, reference, owner=user_id)
+            db.commit()
+        except HTTPException:
+            # An uncertain/provider-error result must remain pending. It is not
+            # discarded and the scheduled reconciler will retry it.
+            db.rollback()
+            if not lock_user(db, user_id):
+                raise HTTPException(409, "Could not reconcile earlier payment attempts.") from None
 
 
 def verify_data(reference: str) -> dict | None:
@@ -185,7 +224,8 @@ def finalize(
             if row.transaction_id is None:
                 row.status = "reversed"
             return row
-    if state == "failed" and row is not None and row.transaction_id is None and row.status == "pending":
+    if (isinstance(state, str) and state in {"failed", "abandoned", "cancelled", "expired"}
+            and row is not None and row.transaction_id is None and row.status == "pending"):
         row.status = "failed"
     if state != "success":
         return row

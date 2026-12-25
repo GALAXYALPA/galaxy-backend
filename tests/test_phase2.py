@@ -323,7 +323,9 @@ class Phase2Tests(unittest.TestCase):
 
         from sqlalchemy.exc import DBAPIError
         with self.assertRaisesRegex(DBAPIError, "Cannot downgrade while Monnify deposit records exist"):
-            command.downgrade(Config("alembic.ini"), "da80e3f42b19")
+            # Assert the Monnify guard directly. A full chain downgrade now
+            # correctly stops earlier at the newer Paystack preservation guard.
+            self.run_downgrade_step("f81a62de093c_add_monnify_deposits")
 
     def test_held_funds_are_unspendable_until_verified_concurrent_release(self):
         user_id, headers, withdrawal = self.customer("concurrent-hold")
@@ -976,6 +978,40 @@ class Phase2Tests(unittest.TestCase):
                  if call.args[1].endswith("/transaction/initialize")]
         self.assertEqual(calls, [reference, reference])
 
+    def test_new_paystack_attempt_reconciles_old_success_and_uses_fresh_reference(self):
+        merchant, _ = self.paystack_transport()
+        _, headers, _ = self.customer("paystack-new-attempt", ngn=True)
+        first = self.initialize_paystack(headers, key="attempt-one", amount=20000)
+        self.assertEqual(first.status_code, 200, first.text)
+        old_reference = first.json()["reference"]
+        # The customer abandoned the first hosted page, then Paystack confirmed
+        # that payment later. The next deliberate attempt must reconcile it.
+        merchant["payments"][old_reference]["status"] = "success"
+        second = self.initialize_paystack(headers, key="attempt-two", amount=30000)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertNotEqual(second.json()["reference"], old_reference)
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "200.00")
+        self.assertEqual(
+            self.client.get(f"paystack/deposit/verify/{old_reference}", headers=headers).json()["status"],
+            "credited",
+        )
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "200.00")
+
+    def test_conclusively_failed_old_paystack_attempt_does_not_block_fresh_attempt(self):
+        merchant, _ = self.paystack_transport()
+        _, headers, _ = self.customer("paystack-failed-new-attempt", ngn=True)
+        first = self.initialize_paystack(headers, key="attempt-failed", amount=20000)
+        self.assertEqual(first.status_code, 200, first.text)
+        old_reference = first.json()["reference"]
+        merchant["payments"][old_reference]["status"] = "failed"
+        second = self.initialize_paystack(headers, key="attempt-after-failed", amount=30000)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertNotEqual(second.json()["reference"], old_reference)
+        self.assertEqual(
+            self.client.get(f"paystack/deposit/verify/{old_reference}", headers=headers).json()["status"],
+            "failed",
+        )
+
     def test_paystack_authoritative_verification_rejects_mismatches(self):
         merchant, _ = self.paystack_transport()
         _, headers, _ = self.customer("paystack-mismatch", ngn=True)
@@ -1001,6 +1037,7 @@ class Phase2Tests(unittest.TestCase):
     def test_paystack_dva_pending_duplicate_assignment_and_verified_transfer(self):
         merchant, transport = self.paystack_transport()
         from app.models import User
+        from app.models.paystack import PaystackVirtualAccount
         user_id, headers, _ = self.customer("paystack-dva", ngn=True)
         with self.session.begin() as db:
             user = db.get(User, user_id)
@@ -1009,21 +1046,45 @@ class Phase2Tests(unittest.TestCase):
             user.phone = "+2348001234567"
         self.assertEqual(self.client.get("auth/me", headers=headers).status_code, 401)
         headers = self.login("paystack-dva@example.com", "customer-test-password")
+        before_consent = self.client.get("paystack/virtual-account", headers=headers)
+        self.assertEqual(before_consent.status_code, 200)
+        self.assertEqual(before_consent.json()["status"], "consent_required")
+        self.assertTrue(before_consent.json()["consent_required"])
+        self.assertEqual(self.client.post("paystack/virtual-account", headers=headers).status_code, 422)
+        transport.assert_not_called()
+        with self.session() as db:
+            self.assertIsNone(db.get(PaystackVirtualAccount, (user_id, "live")))
+        consent = {"consent_version": "paystack-dva-v1"}
         merchant["identified"] = False
-        self.assertEqual(self.client.post("paystack/virtual-account", headers=headers).status_code, 409)
+        self.assertEqual(self.client.post("paystack/virtual-account", headers=headers, json=consent).status_code, 409)
+        with self.session.begin() as db:
+            saved_consent = db.get(PaystackVirtualAccount, (user_id, "live"))
+            self.assertEqual(saved_consent.consent_version, "paystack-dva-v1")
+            self.assertIsNotNone(saved_consent.consented_at)
+            self.assertIsNone(saved_consent.dispatch_started_at)
         customer = next(iter(merchant["customers"].values()))
         customer["identified"] = True
         merchant["account_timeout"] = True
-        pending = self.client.post("paystack/virtual-account", headers=headers)
+        pending = self.client.get("paystack/virtual-account", headers=headers)
         self.assertEqual(pending.json(), {
-            "status": "pending", "account_number": None, "bank_name": None, "account_name": None,
+            "status": "pending", "consent_required": False, "consented_at": pending.json()["consented_at"],
+            "last_reconciled_at": pending.json()["last_reconciled_at"],
+            "account_number": None, "bank_name": None, "account_name": None,
         })
+        self.assertIsNotNone(pending.json()["consented_at"])
+        # The provider accepted the request before the synthetic client timeout.
+        # Opening Deposit again reconciles the assigned account instead of issuing
+        # another non-idempotent create request.
+        repeated = self.client.get("paystack/virtual-account", headers=headers)
+        self.assertEqual(repeated.json()["status"], "active")
+        self.assertEqual(sum(call.args[:2] == ("POST", "https://api.paystack.co/dedicated_account")
+                             for call in transport.call_args_list), 1)
         self.assertEqual(self.paystack_notify(
             {"customer": {"id": customer["id"], "customer_code": customer["customer_code"]}},
             event="dedicatedaccount.assign.success",
         ).status_code, 200)
         self.assertGreaterEqual(self.client.post("admin/paystack/reconcile", headers=self.admin_headers).json()["events_processed"], 1)
-        self.assertEqual(self.client.post("paystack/virtual-account", headers=headers).json()["status"], "active")
+        self.assertEqual(self.client.post("paystack/virtual-account", headers=headers, json=consent).json()["status"], "active")
         self.assertEqual(self.client.get("paystack/virtual-account", headers=headers).json()["account_number"], "0000000022")
         self.assertIsNone(self.client.get("paystack/virtual-account", headers=headers).json()["account_name"])
         account = next(iter(merchant["accounts"].values()))

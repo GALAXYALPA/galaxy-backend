@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     PAYSTACK_DVA_BANK_SLUG: str = ""
     PAYSTACK_MIN_KOBO: int = Field(10000, ge=100, le=10**15)
     PAYSTACK_MAX_KOBO: int = Field(100000000, ge=100, le=10**15)
+    PAYSTACK_DEPOSIT_RECONCILE_INTERVAL_SECONDS: int = Field(300, ge=60, le=3600)
+    PAYSTACK_DEPOSIT_RECONCILE_BATCH: int = Field(20, ge=1, le=100)
 
     # Monnify
     MONNIFY_WITHDRAWALS_ENABLED: bool = False

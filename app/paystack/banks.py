@@ -24,7 +24,7 @@ def fetch_banks() -> tuple[Bank, ...]:
     banks = {}
     seen = set()
     for _ in range(30):
-        result = api("GET", "/bank", params=params, envelope=True)
+        result = api("GET", "/bank", params=params, envelope=True, retry_safe=True)
         rows, meta = result.get("data"), result.get("meta")
         if not isinstance(rows, list) or not isinstance(meta, dict):
             break

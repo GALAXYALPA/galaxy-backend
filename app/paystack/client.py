@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import re
 import time
 
@@ -7,6 +8,9 @@ import httpx
 from fastapi import HTTPException
 
 from app.core.config import settings
+
+
+logger = logging.getLogger(__name__)
 
 
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.=-]{0,99}")
@@ -31,27 +35,56 @@ def enabled() -> str:
     return current
 
 
-def api(method: str, path: str, *, missing_ok: bool = False, envelope: bool = False, invalid_account: bool = False, **kwargs):
+def api(
+    method: str, path: str, *, missing_ok: bool = False, envelope: bool = False,
+    invalid_account: bool = False, retry_safe: bool = False, **kwargs,
+):
     enabled()
     if settings.PAYSTACK_BASE_URL.rstrip("/") != "https://api.paystack.co":
         raise HTTPException(503, "Invalid Paystack API origin.")
+    operation = "bank_directory" if path == "/bank" else "bank_resolution" if path == "/bank/resolve" else "provider_request"
+    result = None
+    attempts = 3 if retry_safe and method.upper() == "GET" else 1
+    for attempt in range(attempts):
+        try:
+            result = httpx.request(
+                method, "https://api.paystack.co" + path,
+                headers={"Authorization": "Bearer " + settings.PAYSTACK_SECRET_KEY.get_secret_value()},
+                timeout=httpx.Timeout(8, connect=3), trust_env=False, **kwargs,
+            )
+        except httpx.TransportError as exc:
+            if attempt + 1 < attempts:
+                time.sleep(0.1 * (2 ** attempt))
+                continue
+            logger.warning("Paystack request failed: operation=%s error_type=%s", operation, type(exc).__name__)
+            raise HTTPException(502, "Paystack could not confirm the request.") from None
+        if result.status_code in {500, 502, 503, 504} and attempt + 1 < attempts:
+            logger.warning(
+                "Paystack request temporarily unavailable: operation=%s status=%s attempt=%s",
+                operation, result.status_code, attempt + 1,
+            )
+            time.sleep(0.1 * (2 ** attempt))
+            continue
+        break
+    if result is None:
+        raise HTTPException(502, "Paystack could not confirm the request.")
+    if result.status_code == 404 and missing_ok:
+        return None
+    if invalid_account and result.status_code in (400, 422):
+        raise HTTPException(422, "Paystack could not resolve this bank account.")
     try:
-        result = httpx.request(
-            method, "https://api.paystack.co" + path,
-            headers={"Authorization": "Bearer " + settings.PAYSTACK_SECRET_KEY.get_secret_value()},
-            timeout=httpx.Timeout(8, connect=3),
-            **kwargs,
-        )
-        if result.status_code == 404 and missing_ok:
-            return None
-        if invalid_account and result.status_code in (400, 422):
-            raise HTTPException(422, "Paystack could not resolve this bank account.")
         result.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        logger.warning("Paystack request rejected: operation=%s status=%s", operation, exc.response.status_code)
+        raise HTTPException(502, "Paystack could not confirm the request.") from None
+    try:
         response = result.json()
-        if isinstance(response, dict) and response.get("status") is True:
-            return response if envelope else response.get("data", {})
-    except (httpx.HTTPError, ValueError):
-        pass
+    except ValueError as exc:
+        logger.warning("Paystack response invalid: operation=%s error_type=%s", operation, type(exc).__name__)
+        raise HTTPException(502, "Paystack could not confirm the request.") from None
+    if isinstance(response, dict) and response.get("status") is True:
+        return response if envelope else response.get("data", {})
+    logger.warning("Paystack response rejected: operation=%s status=%s reason=invalid_envelope", operation, result.status_code)
     raise HTTPException(502, "Paystack could not confirm the request.")
 
 

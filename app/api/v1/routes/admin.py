@@ -6,13 +6,15 @@ from sqlalchemy import String, cast, func, select
 from sqlalchemy.orm import Session
 
 from app.auth.admin import get_current_admin, require_super_admin
-from app.auth.ngn import ngn_review_action
+from app.auth.ngn import ngn_bytid_required, ngn_review_action
 from app.auth.security import verify_password
 from app.database.database import get_db
 from app.models.admin import Admin
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.models.wallet import Wallet
+from app.models.kyc_attempt import KycAttempt
+from app.core.config import settings
 from app.schemas.admin import (
     AdminLoginRequest,
     AdminLoginResponse,
@@ -199,11 +201,17 @@ def admin_list_users(
     if email_verified is not None:
         query = query.where(User.email_verified_at.is_not(None) if email_verified else User.email_verified_at.is_(None))
     if ngn_approved is not None:
-        approved = ngn_review_action(cast(User.id, String)) == "ngn_eligibility_approved"
+        latest_action = ngn_review_action(cast(User.id, String))
         active_wallet = select(Wallet.id).where(
             Wallet.user_id == User.id, Wallet.currency == "NGN", func.lower(Wallet.status) == "active",
         ).exists()
-        eligible = func.coalesce(approved, False) & User.is_active & active_wallet
+        eligible = func.coalesce(latest_action != "ngn_eligibility_revoked", True) & User.is_active & active_wallet
+        if ngn_bytid_required(db):
+            latest_kyc_status = select(KycAttempt.status).where(
+                KycAttempt.user_id == User.id,
+                KycAttempt.environment == settings.BYTID_ENVIRONMENT,
+            ).order_by(KycAttempt.created_at.desc(), KycAttempt.id.desc()).limit(1).scalar_subquery()
+            eligible = eligible & (settings.BYTID_ENVIRONMENT == "live") & (latest_kyc_status == "approved")
         query = query.where(eligible if ngn_approved else ~eligible)
 
     total = db.scalar(select(func.count()).select_from(query.subquery()))

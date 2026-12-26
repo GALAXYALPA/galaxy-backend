@@ -72,6 +72,7 @@ def revoke(
     lock_user(db, row.user_id)
     row = get_beneficiary(db, identifier)
     row.ngn_approval_id = None
+    row.ownership_review_status = "revoked"
     create_admin_audit_log(db, admin, "revoke_ownership", "paystack_beneficiary", str(identifier),
                            description=payload.reason, request=request)
     result = beneficiary_summary(row, None)

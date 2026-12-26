@@ -29,6 +29,9 @@ class PaystackBeneficiary(Base):
     account_name: Mapped[str] = mapped_column(String(180))
     ngn_approval_id: Mapped[UUID | None] = mapped_column(ForeignKey("admin_audit_logs.id"))
     kyc_attempt_id: Mapped[UUID | None] = mapped_column(ForeignKey("kyc_attempts.id"))
+    ownership_review_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending_review", server_default="pending_review",
+    )
     recipient_code: Mapped[str | None] = mapped_column(String(100), unique=True)
     recipient_id: Mapped[int | None] = mapped_column(ProviderIdentifier, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

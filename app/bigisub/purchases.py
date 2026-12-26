@@ -151,7 +151,7 @@ def reserve(
 ) -> tuple[UtilityIntent, bool, object | None]:
     check_transaction_pin(db, user, pin)
     if not has_ngn_eligibility(db, user.id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     intent = locked_intent(db, identifier, user.id)
     if intent.state != "quoted":
         return intent, False, None

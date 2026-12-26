@@ -139,7 +139,7 @@ def quote_utility(
     available = provider is not None and provider.supports(body.product, body.recipient, body.face_kobo)
     intent = quote(db, user, body.product, body.recipient, body.face_kobo)
     if available and hasattr(provider, "preflight") and not has_ngn_eligibility(db, user.id):
-        raise HTTPException(403, "Independent NGN wallet verification is required before provider validation.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     prepared = preflight(provider, intent) if available else None
     validation = prepared[2] if prepared else None
     result = {**summary(intent), "purchase_available": available,
@@ -204,7 +204,7 @@ def reveal_voucher(
     if row is None or row.user_id != user.id or row.state != "fulfilled" or not (row.fulfillment or {}).get("sealed_voucher") or utility_reversal_credit(db, identifier):
         raise HTTPException(404, "Voucher not found.")
     if not has_ngn_eligibility(db, user.id):
-        raise HTTPException(403, "Independent NGN wallet verification is required.")
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
     pin = body.transaction_pin.get_secret_value()
     if not pin.isascii() or not pin.isdecimal():
         raise HTTPException(422, "Enter a four-digit transaction PIN.")

@@ -48,6 +48,44 @@ class PaystackBankDirectoryTests(unittest.TestCase):
         self.assertEqual(params_seen[1]["next"], "next-page")
         self.assertTrue(all(call.kwargs["retry_safe"] for call in request.call_args_list))
 
+    def test_duplicate_bank_codes_are_retained_and_resolved_by_provider_bank_id(self):
+        page = envelope([
+            bank("50840", "U and C MFB", 919),
+            bank("50840", "U&C Microfinance Bank Ltd", 690),
+        ])
+        with patch("app.paystack.banks.api", return_value=page):
+            directory = banks.fetch_banks()
+        self.assertEqual(
+            [(item.name, item.code, item.id) for item in directory],
+            [("U and C MFB", "50840", 919), ("U&C Microfinance Bank Ltd", "50840", 690)],
+        )
+        with patch("app.paystack.banks.directory", return_value=(directory, False)), patch(
+            "app.paystack.banks.api",
+            return_value={"account_number": "0123456789", "bank_id": 690, "account_name": "Test Customer"},
+        ):
+            selected, account_name = banks.resolve("50840", "0123456789")
+        self.assertEqual(selected.name, "U&C Microfinance Bank Ltd")
+        self.assertEqual(account_name, "Test Customer")
+
+    def test_duplicate_provider_bank_id_with_conflicting_details_is_rejected(self):
+        page = envelope([
+            bank("50840", "U and C MFB", 919),
+            bank("51253", "Different Bank", 919),
+        ])
+        with patch("app.paystack.banks.api", return_value=page):
+            with self.assertRaises(HTTPException) as failure:
+                banks.fetch_banks()
+        self.assertEqual(failure.exception.status_code, 502)
+
+    def test_account_resolution_rejects_provider_bank_id_outside_selected_code(self):
+        directory = (banks.Bank("50840", "U and C MFB", 919),)
+        with patch("app.paystack.banks.directory", return_value=(directory, False)), patch(
+            "app.paystack.banks.api",
+            return_value={"account_number": "0123456789", "bank_id": 690, "account_name": "Test Customer"},
+        ):
+            with self.assertRaises(HTTPException) as failure:
+                banks.resolve("50840", "0123456789")
+        self.assertEqual(failure.exception.status_code, 502)
     def test_malformed_or_incomplete_provider_response_is_not_empty_success(self):
         with patch("app.paystack.banks.api", return_value={"data": "bad", "meta": {}}):
             with self.assertRaises(HTTPException) as failure:

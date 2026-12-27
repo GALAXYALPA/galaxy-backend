@@ -59,4 +59,5 @@ class PaystackWithdrawal(Base):
     transaction_id: Mapped[UUID] = mapped_column(ForeignKey("transactions.id"), unique=True)
     refund_id: Mapped[UUID | None] = mapped_column(ForeignKey("transactions.id"), unique=True)
     checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    reconciliation_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

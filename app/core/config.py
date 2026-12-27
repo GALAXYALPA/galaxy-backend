@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     PAYSTACK_WITHDRAWAL_MAX_KOBO: int | None = Field(None, ge=100, le=10**15)
     PAYSTACK_WITHDRAWAL_DAILY_KOBO: int | None = Field(None, ge=100, le=10**15)
     PAYSTACK_WITHDRAWAL_FEE_KOBO: int | None = Field(None, ge=0, le=10**15)
+    # Conservative all-in Paystack transfer charge reserve, configured from the
+    # merchant's current pricing (including applicable statutory charges).
+    PAYSTACK_WITHDRAWAL_PROVIDER_RESERVE_KOBO: int | None = Field(None, ge=0, le=10**15)
     PAYSTACK_DVA_BANK_SLUG: str = ""
     PAYSTACK_MIN_KOBO: int = Field(10000, ge=100, le=10**15)
     PAYSTACK_MAX_KOBO: int = Field(100000000, ge=100, le=10**15)

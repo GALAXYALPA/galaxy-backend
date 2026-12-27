@@ -21,7 +21,7 @@ _lock = Lock()
 
 def fetch_banks() -> tuple[Bank, ...]:
     params = {"country": "nigeria", "currency": "NGN", "use_cursor": "true", "perPage": 100}
-    banks = {}
+    banks_by_provider_id = {}
     seen = set()
     for _ in range(30):
         result = api("GET", "/bank", params=params, envelope=True, retry_safe=True)
@@ -40,12 +40,12 @@ def fetch_banks() -> tuple[Bank, ...]:
                 and isinstance(name, str) and 0 < len(name.strip()) <= 180
             ):
                 bank = Bank(code, name.strip(), identifier)
-                if code in banks and banks[code] != bank:
-                    raise HTTPException(502, "Paystack returned ambiguous bank codes.")
-                banks[code] = bank
+                if identifier in banks_by_provider_id and banks_by_provider_id[identifier] != bank:
+                    raise HTTPException(502, "Paystack returned conflicting bank records.")
+                banks_by_provider_id[identifier] = bank
         cursor = meta.get("next")
-        if cursor is None and banks:
-            return tuple(sorted(banks.values(), key=lambda bank: (bank.name.casefold(), bank.code)))
+        if cursor is None and banks_by_provider_id:
+            return tuple(sorted(banks_by_provider_id.values(), key=lambda bank: (bank.name.casefold(), bank.code, bank.id)))
         if not isinstance(cursor, str) or not 0 < len(cursor) <= 500 or cursor in seen:
             break
         seen.add(cursor)
@@ -71,17 +71,18 @@ def directory() -> tuple[tuple[Bank, ...], bool]:
 
 def resolve(bank_code: str, account_number: str) -> tuple[Bank, str]:
     banks, _ = directory()
-    bank = next((item for item in banks if item.code == bank_code), None)
-    if bank is None:
+    candidates = tuple(item for item in banks if item.code == bank_code)
+    if not candidates:
         raise HTTPException(422, "Unsupported Nigerian bank code.")
     result = api("GET", "/bank/resolve", invalid_account=True, params={
         "account_number": account_number, "bank_code": bank_code,
     })
     if not isinstance(result, dict):
         raise HTTPException(502, "Invalid Paystack account resolution response.")
+    bank = next((item for item in candidates if result.get("bank_id") == item.id), None)
     name = result.get("account_name")
     if (
-        result.get("account_number") != account_number or result.get("bank_id") != bank.id
+        result.get("account_number") != account_number or bank is None
         or not isinstance(name, str) or not 0 < len(name.strip()) <= 180
     ):
         raise HTTPException(502, "Paystack could not confirm the account details.")

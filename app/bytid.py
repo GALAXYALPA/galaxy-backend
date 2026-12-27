@@ -1,5 +1,7 @@
 import hashlib
 import hmac
+import logging
+import re
 import time
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -14,6 +16,9 @@ from app.core.config import settings
 from app.database.database import get_db
 from app.models.kyc_attempt import KycAttempt
 from app.models.user import User
+
+
+logger = logging.getLogger(__name__)
 
 
 def lock_user(db: Session, user_id: UUID) -> bool:
@@ -53,6 +58,7 @@ def require_approved_kyc(
 def provider_request(method: str, path: str, **kwargs) -> dict:
     prefix = "uvk_live_" if settings.BYTID_ENVIRONMENT == "live" else "uvk_test_"
     if not settings.BYTID_API_KEY.startswith(prefix):
+        logger.warning("BytID credential mode mismatch environment=%s", settings.BYTID_ENVIRONMENT)
         raise HTTPException(503, "BytID is unavailable.")
     try:
         response = httpx.request(
@@ -62,14 +68,39 @@ def provider_request(method: str, path: str, **kwargs) -> dict:
             timeout=httpx.Timeout(4, connect=2),
             **kwargs,
         )
-        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        logger.warning("BytID request failed operation=kyc_requests error_type=%s", type(exc).__name__)
+        raise HTTPException(502, "BytID returned no usable result.") from None
+
+    if not response.is_success:
+        provider_code = None
+        try:
+            payload = response.json()
+            error = payload.get("error") if isinstance(payload, dict) else None
+            code = error.get("code") if isinstance(error, dict) else None
+            if isinstance(code, str) and re.fullmatch(r"[a-z0-9_.-]{1,64}", code):
+                provider_code = code
+        except ValueError:
+            pass
+        logger.warning(
+            "BytID request rejected operation=kyc_requests status=%s provider_code=%s",
+            response.status_code,
+            provider_code or "unavailable",
+        )
+        raise HTTPException(502, "BytID returned no usable result.")
+
+    try:
         envelope = response.json()
-        if isinstance(envelope, dict) and envelope.get("success") is True:
-            result = envelope.get("data")
-            if isinstance(result, dict):
-                return result
-    except (httpx.HTTPError, ValueError):
-        pass
+    except ValueError:
+        logger.warning("BytID response invalid operation=kyc_requests status=%s reason=invalid_json",
+                       response.status_code)
+        raise HTTPException(502, "BytID returned no usable result.") from None
+    if isinstance(envelope, dict) and envelope.get("success") is True:
+        result = envelope.get("data")
+        if isinstance(result, dict):
+            return result
+    logger.warning("BytID response invalid operation=kyc_requests status=%s reason=invalid_envelope",
+                   response.status_code)
     raise HTTPException(502, "BytID returned no usable result.")
 
 

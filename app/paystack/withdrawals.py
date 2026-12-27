@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import hmac
+import logging
 import re
 from uuid import UUID, uuid4
 
@@ -25,15 +26,19 @@ from app.paystack.beneficiaries import (
     get_beneficiary,
     withdrawals_enabled,
 )
-from app.paystack.client import api, enabled
+from app.paystack.client import PaystackDefinitiveRejection, api, enabled
 from app.paystack.customers import provider_id
 from app.paystack.deposits import ngn_wallet
 from app.wallet.service import WalletService, ensure_spendable
 
 
+logger = logging.getLogger(__name__)
+
+
 TRANSFER_REFERENCE = re.compile(r"wd-[a-f0-9]{32}")
 TRANSFER_CODE = re.compile(r"TRF_[A-Za-z0-9]{1,90}")
 TRANSFER_EVENTS = {"transfer.success", "transfer.failed", "transfer.reversed"}
+MAX_AUTOMATIC_RECONCILIATION_ATTEMPTS = 8
 STATES = {
     "pending": "pending", "otp": "approval_required", "received": "approval_required",
     "abandoned": "provider_review", "blocked": "provider_review", "rejected": "provider_review",
@@ -56,6 +61,47 @@ def summary(row: PaystackWithdrawal, beneficiary=None) -> dict:
             "account_last4": beneficiary.account_number[-4:],
         })
     return result
+
+
+def lock_merchant_liquidity(db: Session) -> None:
+    """Serialize payout reservations across backend workers on PostgreSQL."""
+    if db.get_bind().dialect.name != "postgresql":
+        raise HTTPException(503, "Withdrawal liquidity checks require PostgreSQL locking.")
+    db.execute(select(func.pg_advisory_xact_lock(1095510081, 1)))
+
+
+def paystack_ngn_balance_kobo() -> int:
+    data = api("GET", "/balance", retry_safe=True)
+    if not isinstance(data, list):
+        raise HTTPException(503, "Paystack merchant liquidity could not be verified.")
+    balances = [item for item in data if isinstance(item, dict) and item.get("currency") == "NGN"]
+    if len(balances) != 1 or type(balances[0].get("balance")) is not int or balances[0]["balance"] < 0:
+        raise HTTPException(503, "Paystack merchant liquidity could not be verified.")
+    return balances[0]["balance"]
+
+
+def assert_merchant_liquidity(
+    db: Session, *, amount_kobo: int, include_reference: str | None = None,
+) -> int:
+    """Require available Paystack funds plus a configured all-in charge reserve.
+
+    Queued and unknown transfers stay reserved because their provider outcome can
+    be ambiguous. The configured reserve must cover every applicable fee/tax.
+    """
+    reserve_fee = settings.PAYSTACK_WITHDRAWAL_PROVIDER_RESERVE_KOBO
+    if reserve_fee is None:
+        raise HTTPException(503, "Paystack transfer charge reserve is not configured.")
+    balance = paystack_ngn_balance_kobo()
+    pending = db.scalars(select(PaystackWithdrawal.amount_kobo).where(
+        PaystackWithdrawal.status.in_(("queued", "unknown", "provider_review")),
+        PaystackWithdrawal.reference != (include_reference or ""),
+    )).all()
+    required = sum(int(value) + reserve_fee for value in pending) + amount_kobo + reserve_fee
+    if balance < required:
+        logger.warning("Paystack withdrawal liquidity preflight denied balance_kobo=%s required_kobo=%s",
+                       balance, required)
+        raise HTTPException(503, "Paystack merchant liquidity is insufficient for this withdrawal.")
+    return balance
 
 
 QUOTE_AUDIENCE = "alpa-paystack-withdrawal-quote"
@@ -178,6 +224,11 @@ def reserve(
     if daily_usage(db, user.id, start) + amount > terms["daily_limit_kobo"]:
         raise HTTPException(422, "Daily Paystack withdrawal limit exceeded.")
 
+    # This transaction-level advisory lock is held until the reservation is
+    # committed, so separate workers cannot pass the same balance check.
+    lock_merchant_liquidity(db)
+    assert_merchant_liquidity(db, amount_kobo=amount)
+
     wallet = ngn_wallet(db, user.id, lock=True)
     if wallet.status.lower() != "active":
         raise HTTPException(400, "Wallet is not active.")
@@ -267,14 +318,19 @@ def dispatch(db: Session, reference: str, *, retry: bool = False) -> PaystackWit
     row = lock_withdrawal(db, reference)
     if row is None:
         raise HTTPException(404, "Withdrawal not found.")
-    if row.status != "queued" and not (retry and row.status == "unknown" and row.provider_id is None):
+    if row.status != "queued" and not (
+        retry and row.status in ("unknown", "provider_review") and row.provider_id is None
+    ):
         return row
     preflight(db, row)
+    lock_merchant_liquidity(db)
+    assert_merchant_liquidity(db, amount_kobo=row.amount_kobo, include_reference=row.reference)
     # Commit the dispatch marker before the external POST. A restart verifies this
     # reference first; only an operator may retry an uncertain send with the same reference.
     row.status = "unknown"
     row.checked_at = datetime.now(timezone.utc)
     db.commit()
+    logger.info("Paystack withdrawal dispatch started reference=%s", reference)
     row = lock_withdrawal(db, reference)
     if row.status != "unknown" or row.provider_id is not None:
         return row
@@ -283,12 +339,26 @@ def dispatch(db: Session, reference: str, *, retry: bool = False) -> PaystackWit
         data = api("POST", "/transfer", json={
             "source": "balance", "amount": row.amount_kobo, "recipient": row.recipient_code,
             "reference": row.reference, "currency": "NGN",
-        })
+        }, definitive_rejection=True)
         row.provider_id, row.transfer_code, row.provider_status = provider_fields(row, data, initiated=True)
         row.status = "approval_required" if row.provider_status in ("otp", "received") else "pending"
+        logger.info("Paystack withdrawal dispatch accepted reference=%s status=%s", reference, row.provider_status)
+    except PaystackDefinitiveRejection:
+        row = lock_withdrawal(db, reference)
+        row.status = "failed"
+        row.provider_status = "failed"
+        row.checked_at = datetime.now(timezone.utc)
+        transaction = db.get(Transaction, row.transaction_id, populate_existing=True, with_for_update=True)
+        transaction.status = "failed"
+        refund = WalletService.refund_withdrawal(
+            db, transaction=transaction, description="Paystack definitively rejected the withdrawal request",
+        )
+        db.flush()
+        row.refund_id = refund.id
+        logger.warning("Paystack withdrawal definitively rejected and refunded reference=%s", reference)
     except HTTPException:
         # An uncertain submission never credits the wallet back.
-        pass
+        logger.warning("Paystack withdrawal submission outcome ambiguous reference=%s", reference)
     db.commit()
     return row
 
@@ -299,9 +369,28 @@ def reconcile(db: Session, reference: str) -> tuple[PaystackWithdrawal | None, b
     row = lock_withdrawal(db, reference)
     if row is None:
         return None, False
-    data = api("GET", f"/transfer/verify/{reference}", missing_ok=True)
-    row.checked_at = datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    try:
+        data = api("GET", f"/transfer/verify/{reference}", missing_ok=True, retry_safe=True)
+    except HTTPException:
+        row.checked_at = now
+        if row.status in ("queued", "unknown", "pending", "approval_required"):
+            row.reconciliation_attempts += 1
+            if row.reconciliation_attempts >= MAX_AUTOMATIC_RECONCILIATION_ATTEMPTS:
+                row.status = "provider_review"
+        return row, False
+    row.checked_at = now
+    if row.status in ("queued", "unknown", "pending", "approval_required"):
+        row.reconciliation_attempts += 1
     if data is None:
+        if row.status in ("queued", "unknown", "pending", "approval_required") and (
+            row.reconciliation_attempts >= MAX_AUTOMATIC_RECONCILIATION_ATTEMPTS
+        ):
+            # A series of 404s is still not proof of non-acceptance. Stop automatic
+            # polling and move to audited operator investigation without refund.
+            row.status = "provider_review"
+        logger.info("Paystack withdrawal verification unresolved reference=%s attempts=%s status=%s",
+                    reference, row.reconciliation_attempts, row.status)
         return row, False
 
     row.provider_id, row.transfer_code, verified = provider_fields(row, data)
@@ -315,6 +404,7 @@ def reconcile(db: Session, reference: str) -> tuple[PaystackWithdrawal | None, b
     ngn_wallet(db, row.user_id, lock=True)
     previous = row.status
     row.provider_status = verified
+    logger.info("Paystack withdrawal provider status confirmed reference=%s status=%s", reference, verified)
     if previous in ("failed", "reversed"):
         if verified == "success":
             row.status = "conflict"
@@ -345,15 +435,31 @@ def reconcile(db: Session, reference: str) -> tuple[PaystackWithdrawal | None, b
 
 
 def reconcile_withdrawals(db: Session, now: datetime, limit: int) -> int:
-    refs = db.scalars(select(PaystackWithdrawal.reference).where(
+    candidates = db.scalars(select(PaystackWithdrawal).where(
         or_(
-            (PaystackWithdrawal.status.in_(("queued", "unknown", "pending", "approval_required", "provider_review")))
-            & or_(PaystackWithdrawal.checked_at.is_(None),
-                   PaystackWithdrawal.checked_at <= now - timedelta(minutes=5)),
+            PaystackWithdrawal.status.in_(("queued", "unknown", "pending", "approval_required"))
+            & (PaystackWithdrawal.reconciliation_attempts < MAX_AUTOMATIC_RECONCILIATION_ATTEMPTS),
             (PaystackWithdrawal.status == "completed")
             & (PaystackWithdrawal.checked_at <= now - timedelta(days=1)),
         ),
-    ).order_by(PaystackWithdrawal.checked_at.asc().nulls_first(), PaystackWithdrawal.created_at).limit(limit)).all()
+    ).order_by(PaystackWithdrawal.checked_at.asc().nulls_first(), PaystackWithdrawal.created_at)
+      .limit(min(1000, max(limit * 10, limit)))).all()
+    refs = []
+    for candidate in candidates:
+        checked_at = candidate.checked_at
+        if checked_at is not None and checked_at.tzinfo is None:
+            checked_at = checked_at.replace(tzinfo=timezone.utc)
+        if candidate.status == "completed":
+            due = checked_at is not None and checked_at <= now - timedelta(days=1)
+        elif candidate.status == "queued" and not settings.PAYSTACK_WITHDRAWALS_ENABLED:
+            due = False
+        else:
+            backoff = timedelta(seconds=min(3600, 30 * (2 ** candidate.reconciliation_attempts)))
+            due = checked_at is None or checked_at <= now - backoff
+        if due:
+            refs.append(candidate.reference)
+        if len(refs) >= limit:
+            break
     db.rollback()
     for reference in refs:
         try:

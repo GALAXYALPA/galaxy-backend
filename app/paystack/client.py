@@ -13,6 +13,14 @@ from app.core.config import settings
 logger = logging.getLogger(__name__)
 
 
+class PaystackDefinitiveRejection(Exception):
+    """A structured Paystack 4xx response proving this request was rejected."""
+
+    def __init__(self, status_code: int):
+        self.status_code = status_code
+        super().__init__("Paystack definitively rejected the request.")
+
+
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.=-]{0,99}")
 CUSTOMER_CODE = re.compile(r"CUS_[A-Za-z0-9]{1,90}")
 
@@ -65,7 +73,7 @@ def connectivity_probe(transport=None) -> dict:
 
 def api(
     method: str, path: str, *, missing_ok: bool = False, envelope: bool = False,
-    invalid_account: bool = False, retry_safe: bool = False, **kwargs,
+    invalid_account: bool = False, retry_safe: bool = False, definitive_rejection: bool = False, **kwargs,
 ):
     enabled()
     if settings.PAYSTACK_BASE_URL.rstrip("/") != "https://api.paystack.co":
@@ -100,6 +108,15 @@ def api(
         raise HTTPException(502, "Paystack could not confirm the request.")
     if result.status_code == 404 and missing_ok:
         return None
+    if definitive_rejection and 400 <= result.status_code < 500:
+        try:
+            rejected = result.json()
+        except ValueError:
+            rejected = None
+        if isinstance(rejected, dict) and rejected.get("status") is False:
+            logger.info("Paystack request definitively rejected: operation=%s status=%s", operation,
+                        result.status_code)
+            raise PaystackDefinitiveRejection(result.status_code)
     if invalid_account and result.status_code in (400, 422):
         raise HTTPException(422, "Paystack could not resolve this bank account.")
     try:

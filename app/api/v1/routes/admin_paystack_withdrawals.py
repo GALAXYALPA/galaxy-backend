@@ -15,10 +15,13 @@ from app.bytid import lock_user
 from app.database.database import get_db
 from app.models.admin import Admin
 from app.models.paystack_withdrawal import PaystackBeneficiary, PaystackWithdrawal
+from app.models.transaction import Transaction
 from app.models.user import User
 from app.paystack.beneficiaries import approve_beneficiary, beneficiary_summary, get_beneficiary
-from app.paystack.withdrawals import dispatch, reconcile, summary
+from app.paystack.withdrawals import dispatch, paystack_ngn_balance_kobo, reconcile, summary
 from app.services.admin_audit import create_admin_audit_log
+from app.wallet.service import WalletService
+from app.core.config import settings
 
 
 router = APIRouter(prefix="/admin/paystack", tags=["Admin Paystack Withdrawals"])
@@ -31,6 +34,10 @@ class OwnershipReview(BaseModel):
 
 class OperatorReason(BaseModel):
     reason: str = Field(min_length=5, max_length=500)
+
+
+class ProviderRecoveryEvidence(OperatorReason):
+    provider_evidence_reference: str = Field(pattern=r"^[A-Za-z0-9._:/-]{5,120}$")
 
 
 def beneficiary_review_summary(row: PaystackBeneficiary, approval_id: UUID | None) -> dict:
@@ -227,7 +234,33 @@ def review_withdrawals(
     ).offset(offset).limit(limit))
     return [{**summary(row), "user_id": row.user_id, "provider_status": row.provider_status,
              "provider_id": row.provider_id, "transfer_code": row.transfer_code,
+             "reconciliation_attempts": row.reconciliation_attempts,
              "checked_at": row.checked_at} for row in rows]
+
+
+@router.get("/withdrawals/liquidity")
+def withdrawal_liquidity(
+    response: Response, admin: Admin = Depends(finance_viewer), db: Session = Depends(get_db),
+):
+    """Admin-only live Paystack liquidity and local reservation summary."""
+    response.headers["Cache-Control"] = "no-store"
+    reserve_fee = settings.PAYSTACK_WITHDRAWAL_PROVIDER_RESERVE_KOBO
+    try:
+        balance = paystack_ngn_balance_kobo()
+    except HTTPException:
+        return {"status": "unavailable", "provider": "paystack", "currency": "NGN",
+                "withdrawals_enabled": False, "provider_reserve_fee_kobo": reserve_fee}
+    pending = db.scalars(select(PaystackWithdrawal.amount_kobo).where(
+        PaystackWithdrawal.status.in_(("queued", "unknown", "provider_review")),
+    )).all()
+    reserved = sum(int(value) + (reserve_fee or 0) for value in pending)
+    minimum = settings.PAYSTACK_WITHDRAWAL_MIN_KOBO or 0
+    threshold = minimum + (reserve_fee or 0)
+    enabled = bool(settings.PAYSTACK_WITHDRAWALS_ENABLED and reserve_fee is not None)
+    status = "disabled" if not enabled else "low" if balance - reserved < threshold else "available"
+    return {"status": status, "provider": "paystack", "currency": "NGN", "available_balance_kobo": balance,
+            "reserved_outflow_kobo": reserved, "provider_reserve_fee_kobo": reserve_fee,
+            "minimum_dispatch_liquidity_kobo": threshold, "withdrawals_enabled": enabled}
 
 
 @router.get("/withdrawals/export.csv")
@@ -281,18 +314,59 @@ def reconcile_one(
 
 @router.post("/withdrawals/{reference}/retry")
 def retry_unknown(
-    payload: OperatorReason, request: Request, reference: str = Path(min_length=1, max_length=100),
+    payload: ProviderRecoveryEvidence, request: Request, reference: str = Path(min_length=1, max_length=100),
     admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
 ):
     row, confirmed = reconcile(db, reference)
     if row is None:
         raise HTTPException(404, "Withdrawal not found.")
-    if confirmed or row.status != "unknown" or row.provider_id is not None:
+    if confirmed or row.status not in ("unknown", "provider_review") or row.provider_id is not None:
         db.commit()
         raise HTTPException(409, "Only a missing provider reference with an uncertain submission can be retried.")
     create_admin_audit_log(db, admin, "retry_same_reference", "paystack_withdrawal", reference,
-                          description=payload.reason, request=request)
+                          description=payload.reason, request=request,
+                          extra_data={"provider_evidence_reference": payload.provider_evidence_reference})
     row = dispatch(db, reference, retry=True)
+    result = summary(row)
+    db.commit()
+    return result
+
+
+@router.post("/withdrawals/{reference}/recover-failed")
+def recover_definitive_failure(
+    payload: ProviderRecoveryEvidence, request: Request,
+    reference: str = Path(min_length=1, max_length=100),
+    admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
+):
+    """Release a reserved withdrawal only when provider evidence is recorded by a super-admin."""
+    row, confirmed = reconcile(db, reference)
+    if row is None:
+        raise HTTPException(404, "Withdrawal not found.")
+    if confirmed or row.status not in ("unknown", "provider_review") or row.provider_id is not None:
+        db.rollback()
+        raise HTTPException(409, "The provider outcome is known or not eligible for evidence-based recovery.")
+    row = db.get(PaystackWithdrawal, reference, populate_existing=True, with_for_update=True)
+    if row.refund_id is not None:
+        result = summary(row)
+        db.commit()
+        return result
+    transaction = db.get(Transaction, row.transaction_id, populate_existing=True, with_for_update=True)
+    if transaction is None or transaction.status not in ("pending", "failed"):
+        db.rollback()
+        raise HTTPException(409, "Withdrawal ledger state requires financial investigation.")
+    transaction.status = "failed"
+    row.status = "failed"
+    row.provider_status = "not_accepted"
+    refund = WalletService.refund_withdrawal(
+        db, transaction=transaction, description="Provider-confirmed non-acceptance of Paystack withdrawal",
+    )
+    db.flush()
+    row.refund_id = refund.id
+    create_admin_audit_log(
+        db, admin, "confirm_nonacceptance_and_refund", "paystack_withdrawal", reference,
+        description=payload.reason.strip(), request=request,
+        extra_data={"provider_evidence_reference": payload.provider_evidence_reference},
+    )
     result = summary(row)
     db.commit()
     return result

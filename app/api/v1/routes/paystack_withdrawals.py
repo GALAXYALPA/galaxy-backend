@@ -124,7 +124,11 @@ def create_withdrawal(
     try:
         if row.status == "queued":
             dispatch(db, reference)
-        row, _ = reconcile(db, reference)
+        row = db.get(PaystackWithdrawal, reference, populate_existing=True)
+        # A queued row means preflight declined to dispatch it. Do not turn that
+        # known local no-send into an unnecessary provider 404 reconciliation.
+        if row.status != "queued":
+            row, _ = reconcile(db, reference)
         db.commit()
     except HTTPException:
         db.rollback()

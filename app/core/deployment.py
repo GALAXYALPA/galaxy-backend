@@ -157,6 +157,7 @@ def _disable_optional_provider_capabilities(config: Settings) -> dict[str, str]:
             config.PAYSTACK_WITHDRAWAL_MAX_KOBO,
             config.PAYSTACK_WITHDRAWAL_DAILY_KOBO,
             config.PAYSTACK_WITHDRAWAL_FEE_KOBO,
+            config.PAYSTACK_WITHDRAWAL_PROVIDER_RESERVE_KOBO,
         ))
     ):
         unavailable["paystack_withdrawals"] = "withdrawal_limits_or_fees_not_configured"
@@ -221,6 +222,7 @@ def _validate_authorized_provider_config(config: Settings) -> None:
         config.PAYSTACK_WITHDRAWAL_MAX_KOBO,
         config.PAYSTACK_WITHDRAWAL_DAILY_KOBO,
         config.PAYSTACK_WITHDRAWAL_FEE_KOBO,
+        config.PAYSTACK_WITHDRAWAL_PROVIDER_RESERVE_KOBO,
     )):
         raise RuntimeError("Paystack withdrawals require explicit fee and limit configuration.")
 

@@ -1266,7 +1266,8 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         merchant, transport = self.paystack_transport()
         upstream = transport.side_effect
         merchant.update(transfers={}, recipients={}, transfer_status="success", transfer_timeout=False,
-                        transfer_verify_timeout=False, bank_timeout=False)
+                        transfer_verify_timeout=False, bank_timeout=False, balance_kobo=100_000_000,
+                        definitive_rejection=False)
         counter = uuid4().int % 10**10
         bank = {"code": "001", "id": 10, "name": "Fixture Bank", "active": True, "is_deleted": False,
                 "currency": "NGN", "country": "Nigeria", "type": "nuban"}
@@ -1289,6 +1290,8 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
                 else:
                     data, cursor = [bank], "fixture-next"
                 envelope = {"status": True, "data": data, "meta": {"next": cursor}}
+            elif method == "GET" and path == "/balance":
+                data = [{"currency": "NGN", "balance": merchant["balance_kobo"]}]
             elif path == "/bank/resolve":
                 number = params["account_number"]
                 if number == "0000000000":
@@ -1311,6 +1314,9 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
                 data = next(row for row in merchant["recipients"].values()
                             if row["recipient_code"] == path.rsplit("/", 1)[1])
             elif method == "POST" and path == "/transfer":
+                if merchant.get("definitive_rejection"):
+                    return httpx.Response(400, json={"status": False, "message": "Insufficient transfer balance"},
+                                          request=httpx.Request(method, url))
                 if merchant.get("missing_timeout"):
                     raise httpx.ReadTimeout("fixture timeout before provider receipt")
                 ref = payload["reference"]
@@ -1345,7 +1351,8 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         transport.side_effect = request
         options = patch.multiple(settings, PAYSTACK_WITHDRAWALS_ENABLED=True,
                                  PAYSTACK_WITHDRAWAL_MIN_KOBO=10000, PAYSTACK_WITHDRAWAL_MAX_KOBO=100000,
-                                 PAYSTACK_WITHDRAWAL_DAILY_KOBO=150000, PAYSTACK_WITHDRAWAL_FEE_KOBO=100)
+                                 PAYSTACK_WITHDRAWAL_DAILY_KOBO=150000, PAYSTACK_WITHDRAWAL_FEE_KOBO=100,
+                                 PAYSTACK_WITHDRAWAL_PROVIDER_RESERVE_KOBO=1000)
         options.start()
         self.addCleanup(options.stop)
         cache = patch.object(banks, "_cache", {})
@@ -1701,6 +1708,94 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             self.assertEqual(len(events), 1)
             self.assertTrue(events[0].processed)
 
+    def test_withdrawal_liquidity_preflight_and_admin_low_balance_status(self):
+        merchant, _ = self.withdrawal_transport()
+        # NGN 200 principal plus the configured NGN 10 provider reserve is 21,000 kobo.
+        merchant["balance_kobo"] = 10_999
+        user_id, headers, _ = self.customer("withdraw-no-merchant-liquidity", ngn=True)
+        self.fund_fixture_wallet(user_id)
+        beneficiary = self.add_fixture_beneficiary(headers)
+        self.assertEqual(self.approve_fixture_beneficiary(beneficiary).status_code, 200)
+
+        result = self.withdraw_fixture(headers, beneficiary)
+        self.assertEqual(result.status_code, 503)
+        self.assertIn("liquidity", result.json()["detail"].lower())
+        self.assertFalse(merchant["transfers"])
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "1000.00")
+        self.assertEqual(self.client.get("paystack/withdrawals", headers=headers).json(), [])
+
+        report = self.client.get("admin/paystack/withdrawals/liquidity", headers=self.admin_headers)
+        self.assertEqual(report.status_code, 200)
+        self.assertEqual(report.json()["status"], "low")
+        self.assertEqual(report.json()["available_balance_kobo"], 10_999)
+
+    def test_definitive_provider_rejection_refunds_once(self):
+        merchant, _ = self.withdrawal_transport()
+        merchant["definitive_rejection"] = True
+        user_id, headers, _ = self.customer("withdraw-provider-rejection", ngn=True)
+        self.fund_fixture_wallet(user_id)
+        beneficiary = self.add_fixture_beneficiary(headers)
+        self.assertEqual(self.approve_fixture_beneficiary(beneficiary).status_code, 200)
+        result = self.withdraw_fixture(headers, beneficiary)
+        self.assertEqual(result.status_code, 202)
+        self.assertEqual(result.json()["status"], "failed")
+        self.assertIsNotNone(result.json()["refund_transaction_id"])
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "1000.00")
+        repeated = self.withdraw_fixture(headers, beneficiary)
+        self.assertEqual(repeated.status_code, 202)
+        history = self.client.get("wallet/transactions", headers=headers).json()
+        self.assertEqual(sum(row["transaction_type"] == "withdrawal_refund" for row in history), 1)
+
+    def test_repeated_provider_404s_never_refund_and_stop_automatic_retry(self):
+        merchant, _ = self.withdrawal_transport()
+        merchant["missing_timeout"] = True
+        user_id, headers, _ = self.customer("withdraw-404-keeps-reserved", ngn=True)
+        self.fund_fixture_wallet(user_id)
+        beneficiary = self.add_fixture_beneficiary(headers)
+        self.assertEqual(self.approve_fixture_beneficiary(beneficiary).status_code, 200)
+        created = self.withdraw_fixture(headers, beneficiary).json()
+        reference = created["reference"]
+        merchant["missing_timeout"] = False
+        endpoint = f"admin/paystack/withdrawals/{reference}/reconcile"
+        for _ in range(8):
+            response = self.client.post(endpoint, headers=self.admin_headers)
+            self.assertEqual(response.status_code, 200)
+        row = response.json()
+        self.assertEqual(row["status"], "provider_review")
+        self.assertIsNone(row["refund_transaction_id"])
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "799.00")
+
+    def test_evidence_based_unknown_recovery_is_audited_and_idempotent(self):
+        from app.models import AdminAuditLog
+        merchant, _ = self.withdrawal_transport()
+        merchant["missing_timeout"] = True
+        user_id, headers, _ = self.customer("withdraw-evidence-recovery", ngn=True)
+        self.fund_fixture_wallet(user_id)
+        beneficiary = self.add_fixture_beneficiary(headers)
+        self.assertEqual(self.approve_fixture_beneficiary(beneficiary).status_code, 200)
+        unknown = self.withdraw_fixture(headers, beneficiary).json()
+        self.assertEqual(unknown["status"], "unknown")
+        merchant["missing_timeout"] = False
+        path = f"admin/paystack/withdrawals/{unknown['reference']}/recover-failed"
+        payload = {"reason": "Provider support confirmed no transfer was accepted",
+                   "provider_evidence_reference": "PSK-SUPPORT-CASE-9021"}
+        recovered = self.client.post(path, headers=self.admin_headers, json=payload)
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertEqual(recovered.json()["status"], "failed")
+        self.assertIsNotNone(recovered.json()["refund_transaction_id"])
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "1000.00")
+        repeated = self.client.post(path, headers=self.admin_headers, json=payload)
+        self.assertEqual(repeated.status_code, 409)
+        history = self.client.get("wallet/transactions", headers=headers).json()
+        self.assertEqual(sum(item["transaction_type"] == "withdrawal_refund" for item in history), 1)
+        with self.session() as db:
+            audit = db.scalar(select(AdminAuditLog).where(
+                AdminAuditLog.action == "confirm_nonacceptance_and_refund",
+                AdminAuditLog.resource_id == unknown["reference"],
+            ))
+            self.assertIsNotNone(audit)
+            self.assertEqual(audit.extra_data["provider_evidence_reference"], "PSK-SUPPORT-CASE-9021")
+
     def test_withdrawal_timeout_approval_and_restart_reconciliation(self):
         import subprocess
         import sys
@@ -1768,11 +1863,17 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.assertFalse(merchant["transfers"])
         merchant["missing_timeout"] = False
         path = f"admin/paystack/withdrawals/{result['reference']}/retry"
-        self.assertIn(self.client.post(path, headers=headers, json={"reason": "Provider check"}).status_code, (401, 403))
-        retry = self.client.post(path, headers=self.admin_headers, json={"reason": "Provider reference investigated"})
+        self.assertIn(self.client.post(path, headers=headers, json={
+            "reason": "Provider check", "provider_evidence_reference": "PSK-CASE-12345",
+        }).status_code, (401, 403))
+        retry = self.client.post(path, headers=self.admin_headers, json={
+            "reason": "Provider reference investigated", "provider_evidence_reference": "PSK-CASE-12345",
+        })
         self.assertEqual(retry.status_code, 200)
         self.assertEqual(retry.json()["reference"], result["reference"])
-        self.assertEqual(self.client.post(path, headers=self.admin_headers, json={"reason": "Duplicate retry"}).status_code, 409)
+        self.assertEqual(self.client.post(path, headers=self.admin_headers, json={
+            "reason": "Duplicate retry", "provider_evidence_reference": "PSK-CASE-12345",
+        }).status_code, 409)
         sent_references = [call.kwargs["json"]["reference"] for call in transport.call_args_list
                            if call.args[:2] == ("POST", "https://api.paystack.co/transfer")]
         self.assertEqual(sent_references, [result["reference"]] * 2)

@@ -22,6 +22,8 @@ def withdrawals_enabled() -> None:
         raise HTTPException(503, "Paystack withdrawals are disabled.")
     if settings.PAYSTACK_BASE_URL.rstrip("/") != "https://api.paystack.co":
         raise HTTPException(503, "Invalid Paystack API origin.")
+    if settings.PAYSTACK_WITHDRAWAL_PROVIDER_RESERVE_KOBO is None:
+        raise HTTPException(503, "Paystack transfer charge reserve is not configured.")
 
 
 def get_beneficiary(

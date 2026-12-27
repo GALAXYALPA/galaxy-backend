@@ -10,6 +10,7 @@ from app.bytid import lock_user
 from app.auth.ngn import ngn_approval, require_ngn_wallet_eligible
 from app.database.database import get_db
 from app.models.paystack_withdrawal import PaystackBeneficiary, PaystackWithdrawal
+from app.models.admin_audit_log import AdminAuditLog
 from app.models.user import User
 from app.paystack.banks import directory, resolve
 from app.paystack.beneficiaries import beneficiary_summary, save_beneficiary
@@ -84,7 +85,17 @@ def list_beneficiaries(
         PaystackBeneficiary.user_id == user.id,
     ).order_by(PaystackBeneficiary.created_at.desc(), PaystackBeneficiary.id).offset(offset).limit(100))
     response.headers["Cache-Control"] = "no-store"
-    return [beneficiary_summary(row, approval) for row in rows]
+    result = []
+    for row in rows:
+        item = beneficiary_summary(row, approval)
+        if item["status"] in {"rejected", "revoked"}:
+            item["review_reason"] = db.scalar(select(AdminAuditLog.description).where(
+                AdminAuditLog.resource_type == "paystack_beneficiary",
+                AdminAuditLog.resource_id == str(row.id),
+                AdminAuditLog.action.in_(("reject_ownership", "revoke_ownership")),
+            ).order_by(AdminAuditLog.created_at.desc(), AdminAuditLog.id.desc()).limit(1))
+        result.append(item)
+    return result
 
 
 @router.post("/withdraw/quote")
@@ -119,7 +130,7 @@ def create_withdrawal(
         db.rollback()
         row = db.get(PaystackWithdrawal, reference)
     response.headers["Cache-Control"] = "no-store"
-    return summary(row)
+    return summary(row, db.get(PaystackBeneficiary, row.beneficiary_id))
 
 
 @router.get("/withdrawals")
@@ -131,7 +142,7 @@ def list_withdrawals(
     rows = db.scalars(select(PaystackWithdrawal).where(
         PaystackWithdrawal.user_id == user.id,
     ).order_by(PaystackWithdrawal.created_at.desc(), PaystackWithdrawal.reference).offset(offset).limit(100))
-    return [summary(row) for row in rows]
+    return [summary(row, db.get(PaystackBeneficiary, row.beneficiary_id)) for row in rows]
 
 
 @router.get("/withdrawals/{reference}")
@@ -143,4 +154,4 @@ def get_withdrawal(
     if row is None or row.user_id != user.id:
         raise HTTPException(404, "Withdrawal not found.")
     response.headers["Cache-Control"] = "no-store"
-    return summary(row)
+    return summary(row, db.get(PaystackBeneficiary, row.beneficiary_id))

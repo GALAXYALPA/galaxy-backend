@@ -1,12 +1,15 @@
+import csv
+import io
+from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from pydantic import AwareDatetime, BaseModel, Field
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.auth.admin import require_super_admin
+from app.auth.admin import get_current_admin, require_super_admin
 from app.auth.ngn import ngn_approval
 from app.bytid import lock_user
 from app.database.database import get_db
@@ -29,18 +32,78 @@ class OperatorReason(BaseModel):
     reason: str = Field(min_length=5, max_length=500)
 
 
+def beneficiary_review_summary(row: PaystackBeneficiary, approval_id: UUID | None) -> dict:
+    """Return the admin review fields without exposing a full bank account number."""
+    return {
+        **beneficiary_summary(row, approval_id),
+        "user_id": row.user_id,
+        "kyc_attempt_id": row.kyc_attempt_id,
+        "ngn_approval_id": row.ngn_approval_id,
+    }
+
+
+def finance_viewer(admin: Admin = Depends(get_current_admin)) -> Admin:
+    if admin.role not in {"finance_operator", "super_admin"}:
+        raise HTTPException(403, "Finance access required.")
+    return admin
+
+
+def withdrawal_report_query(
+    *, user_id: UUID | None, reference: str | None, status: str | None,
+    start: datetime | None, end: datetime | None,
+    minimum_amount_kobo: int | None, maximum_amount_kobo: int | None,
+):
+    if start and end and start >= end:
+        raise HTTPException(422, "Report start must precede end.")
+    if minimum_amount_kobo is not None and maximum_amount_kobo is not None and minimum_amount_kobo > maximum_amount_kobo:
+        raise HTTPException(422, "Minimum amount must not exceed maximum amount.")
+    query = select(PaystackWithdrawal)
+    if user_id is not None:
+        query = query.where(PaystackWithdrawal.user_id == user_id)
+    if reference:
+        query = query.where(PaystackWithdrawal.reference.ilike(reference.strip() + "%"))
+    if status:
+        query = query.where(PaystackWithdrawal.status == status)
+    if start:
+        query = query.where(PaystackWithdrawal.created_at >= start)
+    if end:
+        query = query.where(PaystackWithdrawal.created_at < end)
+    if minimum_amount_kobo is not None:
+        query = query.where(PaystackWithdrawal.amount_kobo >= minimum_amount_kobo)
+    if maximum_amount_kobo is not None:
+        query = query.where(PaystackWithdrawal.amount_kobo <= maximum_amount_kobo)
+    return query.order_by(PaystackWithdrawal.created_at.desc(), PaystackWithdrawal.reference)
+
+
 @router.get("/beneficiaries")
 def review_beneficiaries(
-    user_id: UUID, offset: int = Query(0, ge=0),
+    response: Response,
+    user_id: UUID | None = None, status: str | None = Query(None, pattern=r"^(pending_review|verified|rejected|revoked)$"),
+    offset: int = Query(0, ge=0),
     admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
 ):
-    rows = db.scalars(select(PaystackBeneficiary).where(
-        PaystackBeneficiary.user_id == user_id,
-    ).order_by(PaystackBeneficiary.created_at.desc(), PaystackBeneficiary.id).offset(offset).limit(100))
-    approval = ngn_approval(db, user_id)
-    return [{**beneficiary_summary(row, approval), "user_id": row.user_id,
-             "kyc_attempt_id": row.kyc_attempt_id, "ngn_approval_id": row.ngn_approval_id,
-             "account_number": row.account_number} for row in rows]
+    response.headers["Cache-Control"] = "no-store"
+    query = select(PaystackBeneficiary)
+    if user_id is not None:
+        query = query.where(PaystackBeneficiary.user_id == user_id)
+    if status is not None:
+        query = query.where(PaystackBeneficiary.ownership_review_status == status)
+    rows = db.scalars(query.order_by(PaystackBeneficiary.created_at.desc(), PaystackBeneficiary.id).offset(offset).limit(100))
+    result = []
+    for row in rows:
+        approval = ngn_approval(db, row.user_id)
+        result.append(beneficiary_review_summary(row, approval))
+    return result
+
+
+def notify_beneficiary_customer(db: Session, row: PaystackBeneficiary, audit_id: UUID, *, title: str, message: str) -> None:
+    db.execute(text("""INSERT INTO customer_notifications
+        (user_id,event_key,category,title,message,target_kind,target_id)
+        VALUES (:user_id,:event_key,'withdrawal',:title,:message,'bank_beneficiary',:target_id)
+        ON CONFLICT (user_id,event_key) DO NOTHING"""), {
+        "user_id": row.user_id, "event_key": f"beneficiary-review:{audit_id}",
+        "title": title, "message": message[:1200], "target_id": row.id,
+    })
 
 
 @router.post("/beneficiaries/{identifier}/approve")
@@ -51,15 +114,41 @@ def approve(
     row = get_beneficiary(db, identifier)
     approve_beneficiary(db, row, payload.confirmed_account_name.strip())
     try:
-        create_admin_audit_log(
+        audit = create_admin_audit_log(
             db, admin, "confirm_ownership", "paystack_beneficiary", str(identifier), request=request,
             extra_data={"ngn_approval_id": str(row.ngn_approval_id), "evidence_reference": payload.evidence_reference},
         )
+        notify_beneficiary_customer(db, row, audit.id, title="Bank beneficiary approved",
+                                    message=f"Your {row.bank_name} account ending {row.account_number[-4:]} was approved for withdrawals.")
         result = beneficiary_summary(row, row.ngn_approval_id)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, "Paystack recipient is already mapped.") from None
+    return result
+
+
+@router.post("/beneficiaries/{identifier}/reject")
+def reject(
+    identifier: UUID, payload: OperatorReason, request: Request,
+    admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
+):
+    row = get_beneficiary(db, identifier)
+    if not lock_user(db, row.user_id):
+        raise HTTPException(403, "Customer account is inactive.")
+    row = get_beneficiary(db, identifier, lock=True)
+    row.ngn_approval_id = None
+    row.ownership_review_status = "rejected"
+    audit = create_admin_audit_log(
+        db, admin, "reject_ownership", "paystack_beneficiary", str(identifier),
+        description=payload.reason.strip(), request=request,
+    )
+    notify_beneficiary_customer(
+        db, row, audit.id, title="Bank beneficiary needs attention",
+        message=f"Your {row.bank_name} account ending {row.account_number[-4:]} was not approved. Reason: {payload.reason.strip()}",
+    )
+    result = beneficiary_summary(row, None)
+    db.commit()
     return result
 
 
@@ -69,12 +158,17 @@ def revoke(
     admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
 ):
     row = get_beneficiary(db, identifier)
-    lock_user(db, row.user_id)
-    row = get_beneficiary(db, identifier)
+    if not lock_user(db, row.user_id):
+        raise HTTPException(403, "Customer account is inactive.")
+    row = get_beneficiary(db, identifier, lock=True)
     row.ngn_approval_id = None
     row.ownership_review_status = "revoked"
-    create_admin_audit_log(db, admin, "revoke_ownership", "paystack_beneficiary", str(identifier),
-                           description=payload.reason, request=request)
+    audit = create_admin_audit_log(db, admin, "revoke_ownership", "paystack_beneficiary", str(identifier),
+                                   description=payload.reason.strip(), request=request)
+    notify_beneficiary_customer(
+        db, row, audit.id, title="Bank beneficiary approval revoked",
+        message=f"Approval for your {row.bank_name} account ending {row.account_number[-4:]} was revoked. Reason: {payload.reason.strip()}",
+    )
     result = beneficiary_summary(row, None)
     db.commit()
     return result
@@ -82,13 +176,57 @@ def revoke(
 
 @router.get("/withdrawals")
 def review_withdrawals(
-    offset: int = Query(0, ge=0), admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
+    response: Response,
+    offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
+    user_id: UUID | None = None, reference: str | None = Query(None, min_length=1, max_length=100),
+    status: str | None = Query(None, min_length=1, max_length=24),
+    start: AwareDatetime | None = None, end: AwareDatetime | None = None,
+    minimum_amount_kobo: int | None = Query(None, ge=0, le=10**15),
+    maximum_amount_kobo: int | None = Query(None, ge=0, le=10**15),
+    admin: Admin = Depends(finance_viewer), db: Session = Depends(get_db),
 ):
-    rows = db.scalars(select(PaystackWithdrawal).order_by(
-        PaystackWithdrawal.created_at.desc(), PaystackWithdrawal.reference,
-    ).offset(offset).limit(100))
+    response.headers["Cache-Control"] = "no-store"
+    rows = db.scalars(withdrawal_report_query(
+        user_id=user_id, reference=reference, status=status, start=start, end=end,
+        minimum_amount_kobo=minimum_amount_kobo, maximum_amount_kobo=maximum_amount_kobo,
+    ).offset(offset).limit(limit))
     return [{**summary(row), "user_id": row.user_id, "provider_status": row.provider_status,
-             "transfer_code": row.transfer_code, "checked_at": row.checked_at} for row in rows]
+             "provider_id": row.provider_id, "transfer_code": row.transfer_code,
+             "checked_at": row.checked_at} for row in rows]
+
+
+@router.get("/withdrawals/export.csv")
+def export_withdrawals(
+    user_id: UUID | None = None, reference: str | None = Query(None, min_length=1, max_length=100),
+    status: str | None = Query(None, min_length=1, max_length=24),
+    start: AwareDatetime | None = None, end: AwareDatetime | None = None,
+    minimum_amount_kobo: int | None = Query(None, ge=0, le=10**15),
+    maximum_amount_kobo: int | None = Query(None, ge=0, le=10**15),
+    admin: Admin = Depends(finance_viewer), db: Session = Depends(get_db),
+):
+    rows = list(db.scalars(withdrawal_report_query(
+        user_id=user_id, reference=reference, status=status, start=start, end=end,
+        minimum_amount_kobo=minimum_amount_kobo, maximum_amount_kobo=maximum_amount_kobo,
+    ).limit(10_001)))
+    if len(rows) > 10_000:
+        raise HTTPException(422, "Narrow the filters to export no more than 10,000 withdrawal records.")
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(("reference", "customer_id", "beneficiary_id", "amount_kobo", "fee_kobo",
+                     "total_debit_kobo", "status", "provider_status", "provider_transfer_id",
+                     "transfer_code", "created_at", "last_checked_at"))
+    for row in rows:
+        writer.writerow((row.reference, row.user_id, row.beneficiary_id, row.amount_kobo, row.fee_kobo,
+                         row.amount_kobo + row.fee_kobo, row.status, row.provider_status or "",
+                         row.provider_id or "", row.transfer_code or "", row.created_at.isoformat(),
+                         row.checked_at.isoformat() if row.checked_at else ""))
+    return Response(
+        content=output.getvalue(), media_type="text/csv",
+        headers={
+            "Content-Disposition": 'attachment; filename="customer-withdrawals.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.post("/withdrawals/{reference}/reconcile")

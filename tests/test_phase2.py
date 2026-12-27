@@ -1285,7 +1285,7 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
                 self.assertEqual(params["country"], "nigeria")
                 self.assertEqual(params["use_cursor"], "true")
                 if params.get("next") == "fixture-next":
-                    data, cursor = [{**bank, "id": 11, "code": "002", "name": "Second Bank"}], None
+                    data, cursor = [{**bank, "id": 11, "code": "999992", "name": "OPay"}], None
                 else:
                     data, cursor = [bank], "fixture-next"
                 envelope = {"status": True, "data": data, "meta": {"next": cursor}}
@@ -1386,13 +1386,71 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             wallet_id = db.scalar(select(Wallet.id).where(Wallet.user_id == user_id))
             WalletService.credit(db, wallet_id=wallet_id, amount=Decimal(amount), reference="fixture-" + uuid4().hex)
 
+    def test_admin_withdrawal_report_filters_and_export_omit_full_bank_account(self):
+        self.withdrawal_transport()
+        user_id, headers, _ = self.customer("admin-withdrawal-report", ngn=True)
+        self.fund_fixture_wallet(user_id)
+        beneficiary = self.add_fixture_beneficiary(headers, number="0000000042")
+        self.assertEqual(self.approve_fixture_beneficiary(beneficiary).status_code, 200)
+        created = self.withdraw_fixture(headers, beneficiary, key="report-withdrawal-01")
+        self.assertEqual(created.status_code, 202, created.text)
+        reference = created.json()["reference"]
+
+        filtered = self.client.get(
+            "admin/paystack/withdrawals", headers=self.admin_headers,
+            params={"user_id": str(user_id), "reference": reference[:8], "minimum_amount_kobo": 20000},
+        )
+        self.assertEqual(filtered.status_code, 200, filtered.text)
+        self.assertEqual([row["reference"] for row in filtered.json()], [reference])
+        self.assertEqual(filtered.json()[0]["user_id"], str(user_id))
+        self.assertNotIn("account_number", filtered.json()[0])
+
+        exported = self.client.get(
+            "admin/paystack/withdrawals/export.csv", headers=self.admin_headers,
+            params={"user_id": str(user_id), "reference": reference},
+        )
+        self.assertEqual(exported.status_code, 200, exported.text)
+        self.assertIn(reference, exported.text)
+        self.assertNotIn("0000000042", exported.text)
+        self.assertEqual(self.client.get("admin/paystack/withdrawals").status_code, 401)
+
+    def test_beneficiary_rejection_is_audited_persisted_and_notified(self):
+        self.withdrawal_transport()
+        _, customer, _ = self.customer("beneficiary-rejected", ngn=True)
+        beneficiary = self.add_fixture_beneficiary(customer, number="0000000098")
+        self.assertEqual(beneficiary["status"], "pending_review")
+        self.assertEqual(self.client.get("admin/paystack/beneficiaries", headers=self.admin_headers,
+                                         params={"status": "pending_review"}).status_code, 200)
+        rejected = self.client.post(
+            f"admin/paystack/beneficiaries/{beneficiary['id']}/reject", headers=self.admin_headers,
+            json={"reason": "Ownership evidence did not match"},
+        )
+        self.assertEqual(rejected.status_code, 200, rejected.text)
+        self.assertEqual(rejected.json()["status"], "rejected")
+        rows = self.client.get("paystack/beneficiaries", headers=customer).json()
+        self.assertEqual(rows[0]["status"], "rejected")
+        notifications = self.client.get("notifications", headers=customer).json()["items"]
+        self.assertTrue(any("Ownership evidence did not match" in item["message"] for item in notifications))
+        self.assertEqual(self.client.post(
+            f"paystack/withdraw/quote", headers=customer,
+            json={"beneficiary_id": beneficiary["id"], "amount_kobo": 20000},
+        ).json()["beneficiary_eligible"], False)
+        self.assertIn(self.client.post(
+            f"admin/paystack/beneficiaries/{beneficiary['id']}/reject", headers=customer,
+            json={"reason": "Customer cannot reject"},
+        ).status_code, (401, 403))
+        self.assertEqual(self.client.post(
+            f"admin/paystack/beneficiaries/{beneficiary['id']}/reject", headers=self.admin_headers,
+            json={"reason": "no"},
+        ).status_code, 422)
+
     def test_withdrawal_bank_directory_recipient_ownership_and_recovery(self):
         from app.paystack import banks
         merchant, transport = self.withdrawal_transport()
         _, headers, _ = self.customer("withdraw-bank", ngn=True)
         _, other, _ = self.customer("withdraw-bank-other", ngn=True)
-        directory = self.client.get("paystack/banks?q=second", headers=headers)
-        self.assertEqual(directory.json(), {"banks": [{"name": "Second Bank", "code": "002"}], "stale": False})
+        directory = self.client.get("paystack/banks?q=opay", headers=headers)
+        self.assertEqual(directory.json(), {"banks": [{"name": "OPay", "code": "999992"}], "stale": False})
         self.assertEqual(sum(call.args[1].endswith("/bank") for call in transport.call_args_list), 2)
         self.assertEqual(self.client.get("paystack/banks", headers=headers).status_code, 200)
         self.assertEqual(sum(call.args[1].endswith("/bank") for call in transport.call_args_list), 2)

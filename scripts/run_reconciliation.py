@@ -1,4 +1,9 @@
-"""Run a bounded Railway cron pass without submitting payments."""
+"""Run bounded, financial-write-capable reconciliation work.
+
+This can post already-confirmed provider outcomes to customer ledgers and
+therefore requires an explicitly approved production schedule. It never
+initiates a new provider payment or utility purchase.
+"""
 import json
 import os
 

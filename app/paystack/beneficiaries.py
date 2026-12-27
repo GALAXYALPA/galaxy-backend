@@ -24,8 +24,10 @@ def withdrawals_enabled() -> None:
         raise HTTPException(503, "Invalid Paystack API origin.")
 
 
-def get_beneficiary(db: Session, identifier: UUID, user_id: UUID | None = None) -> PaystackBeneficiary:
-    row = db.get(PaystackBeneficiary, identifier, populate_existing=True)
+def get_beneficiary(
+    db: Session, identifier: UUID, user_id: UUID | None = None, *, lock: bool = False,
+) -> PaystackBeneficiary:
+    row = db.get(PaystackBeneficiary, identifier, populate_existing=True, with_for_update=lock)
     if row is None or (user_id is not None and row.user_id != user_id):
         raise HTTPException(404, "Beneficiary not found.")
     return row
@@ -40,7 +42,11 @@ def beneficiary_summary(row: PaystackBeneficiary, approved_attempt: UUID | None)
     return {
         "id": row.id, "bank_code": row.bank_code, "bank_name": row.bank_name,
         "account_last4": row.account_number[-4:], "account_name": row.account_name,
-        "status": "verified" if ready else "revoked" if row.ownership_review_status == "revoked" else "pending_review",
+        "status": (
+            "verified" if ready else
+            row.ownership_review_status if row.ownership_review_status in {"rejected", "revoked"} else
+            "pending_review"
+        ),
     }
 
 
@@ -80,7 +86,7 @@ def approve_beneficiary(db: Session, row: PaystackBeneficiary, confirmed_name: s
     withdrawals_enabled()
     if not lock_user(db, row.user_id) or not has_ngn_eligibility(db, row.user_id):
         raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
-    row = get_beneficiary(db, row.id)
+    row = get_beneficiary(db, row.id, lock=True)
     _, verified_name = resolve(row.bank_code, row.account_number)
     if verified_name != confirmed_name:
         raise HTTPException(409, "The bank returned a different account name. Review ownership again.")

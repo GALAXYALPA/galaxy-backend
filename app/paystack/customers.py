@@ -1,4 +1,5 @@
 import re
+from datetime import datetime, timezone
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -11,6 +12,9 @@ from app.core.config import settings
 from app.models.paystack import PaystackCustomer, PaystackVirtualAccount
 from app.models.user import User
 from app.paystack.client import CUSTOMER_CODE, api, enabled
+
+
+DVA_CONSENT_VERSION = "paystack-dva-v1"
 
 
 def provider_id(value) -> int | None:
@@ -140,28 +144,87 @@ def reconcile_account(
         save_account(row, data, customer)
     elif row is not None and row.status == "pending" and assignment_failed:
         row.status = "failed"
+    if row is not None:
+        row.last_reconciled_at = datetime.now(timezone.utc)
     return row
 
 
-def assign_account(db: Session, user: User) -> PaystackVirtualAccount:
+def assign_account(
+    db: Session, user: User, *, consent_version: str | None = None,
+) -> PaystackVirtualAccount:
     if not settings.PAYSTACK_DVA_ENABLED or not re.fullmatch(r"[a-z0-9-]{1,80}", settings.PAYSTACK_DVA_BANK_SLUG):
         raise HTTPException(503, "Virtual accounts are unavailable. Use hosted checkout.")
-    customer = customer_record(db, user)
-    row = reconcile_account(db, customer)
-    if row is not None:
+    if consent_version is not None and consent_version != DVA_CONSENT_VERSION:
+        raise HTTPException(422, "Paystack dedicated-account consent version is invalid.")
+    if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
+    current = enabled()
+    row = db.get(PaystackVirtualAccount, (user.id, current))
+    if row is not None and row.status == "active":
         return row
+    if row is not None and row.status == "pending" and row.dispatch_started_at is not None:
+        if row.consent_version is None:
+            if consent_version != DVA_CONSENT_VERSION:
+                return row
+            row.consent_version = consent_version
+            row.consented_at = datetime.now(timezone.utc)
+            db.commit()
+        # The external create request may already have reached Paystack. Never
+        # repeat a non-idempotent DVA create just because its response was lost.
+        customer = customer_record(db, user)
+        row.customer_code = customer.code
+        db.commit()
+        reconcile_account(db, customer)
+        return row
+    if row is None and consent_version != DVA_CONSENT_VERSION:
+        raise HTTPException(428, "Express consent is required before requesting a Paystack deposit account.")
+    if row is not None and row.consent_version is None and consent_version != DVA_CONSENT_VERSION:
+        raise HTTPException(428, "Express consent is required before requesting a Paystack deposit account.")
+    now = datetime.now(timezone.utc)
+    if row is None:
+        row = PaystackVirtualAccount(
+            user_id=user.id, mode=current, customer_code=None,
+            status="pending", consent_version=DVA_CONSENT_VERSION,
+            consented_at=now, dispatch_attempts=0,
+        )
+        db.add(row)
+        # Save express consent before sending this customer's personal details
+        # to Paystack. Provider eligibility may still require additional review.
+        db.commit()
+        if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
+            raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
+        db.refresh(row)
+    elif row.consent_version is None:
+        row.consent_version = DVA_CONSENT_VERSION
+        row.consented_at = now
+        db.commit()
+        if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
+            raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
+        db.refresh(row)
+
+    # Persist explicit customer consent before sending profile information to
+    # Paystack. This includes customer creation, not only the DVA request.
+    customer = customer_record(db, user)
+    row.customer_code = customer.code
+    db.commit()
+    if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
+        raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
+    db.refresh(row)
+    row = reconcile_account(db, customer) or row
+    if row.status == "active":
+        return row
+
     profile = fetch_customer(customer)
     if customer.mode == "live" and profile.get("identified") is not True:
         raise HTTPException(409, "Paystack identity validation is required for virtual accounts.")
     if not user.first_name or not user.last_name or not user.phone:
         raise HTTPException(409, "A name and phone number are required for virtual accounts.")
 
-    row = PaystackVirtualAccount(
-        user_id=user.id, mode=customer.mode, customer_code=customer.code, status="pending",
-    )
-    db.add(row)
-    # Persist the dispatch before the non-idempotent request. An uncertain response is
-    # reconciled by lookup; repeatedly clicking assign cannot dispatch a second request.
+    row.status = "pending"
+    row.dispatch_started_at = now
+    row.dispatch_attempts += 1
+    # Persist consent and dispatch intent before the non-idempotent provider
+    # request. A timeout is reconciled by customer lookup, never blindly resent.
     db.commit()
     if not lock_user(db, user.id) or not has_ngn_eligibility(db, user.id):
         raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")

@@ -34,17 +34,31 @@ class PaystackCustomer(Base):
 
 class PaystackVirtualAccount(Base):
     __tablename__ = "paystack_virtual_accounts"
-    __table_args__ = (UniqueConstraint("mode", "provider_id"), UniqueConstraint("mode", "bank_slug", "number"))
+    __table_args__ = (
+        UniqueConstraint("mode", "provider_id"),
+        UniqueConstraint("mode", "bank_slug", "number"),
+        CheckConstraint(
+            "(consent_version IS NULL AND consented_at IS NULL) OR "
+            "(consent_version = 'paystack-dva-v1' AND consented_at IS NOT NULL)",
+            name="ck_paystack_dva_consent_pair",
+        ),
+        CheckConstraint("dispatch_attempts >= 0", name="ck_paystack_dva_dispatch_attempts"),
+    )
 
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), primary_key=True)
     mode: Mapped[str] = mapped_column(String(4), primary_key=True)
-    customer_code: Mapped[str] = mapped_column(String(100))
+    customer_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
     provider_id: Mapped[int | None] = mapped_column(ProviderIdentifier)
     number: Mapped[str | None] = mapped_column(String(10))
     bank_name: Mapped[str | None] = mapped_column(String(150))
     account_name: Mapped[str | None] = mapped_column(String(255))
     bank_slug: Mapped[str | None] = mapped_column(String(80))
     status: Mapped[str] = mapped_column(String(20))
+    consent_version: Mapped[str | None] = mapped_column(String(32))
+    consented_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dispatch_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dispatch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class PaystackDeposit(Base):

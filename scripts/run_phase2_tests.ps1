@@ -65,6 +65,20 @@ if ($containerInfo.Config.Image -ne 'postgres:18.7' -or $containerInfo.Name.Trim
     throw 'Refusing test run: container identity must be the dedicated alpa-payment-test PostgreSQL 18.7 instance.'
 }
 
+# Docker can report a restarted container as running before PostgreSQL has
+# completed crash recovery. Wait for the server before attempting createdb so
+# a normal startup race does not fail an otherwise safe test run.
+$postgresReady = $false
+for ($attempt = 0; $attempt -lt 30; $attempt++) {
+    & docker exec $Container pg_isready -q -h 127.0.0.1 -p 5432 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $postgresReady = $true
+        break
+    }
+    Start-Sleep -Seconds 2
+}
+if (-not $postgresReady) { throw 'The dedicated PostgreSQL test container did not become ready within 60 seconds.' }
+
 $bindings = $containerInfo.NetworkSettings.Ports.'5432/tcp'
 if (-not $bindings -or @($bindings | Where-Object { $_.HostIp -ne '127.0.0.1' }).Count -gt 0) {
     throw 'Refusing test run: PostgreSQL must be published exclusively on 127.0.0.1.'

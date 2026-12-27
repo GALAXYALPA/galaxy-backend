@@ -89,7 +89,9 @@ def api(
         if result.status_code in {500, 502, 503, 504} and attempt + 1 < attempts:
             logger.warning(
                 "Paystack request temporarily unavailable: operation=%s status=%s attempt=%s",
-                operation, result.status_code, attempt + 1,
+                operation,
+                result.status_code,
+                attempt + 1,
             )
             time.sleep(0.1 * (2 ** attempt))
             continue

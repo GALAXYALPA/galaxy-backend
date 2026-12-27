@@ -10,10 +10,10 @@ from app.auth.dependencies import get_current_user
 from app.auth.ngn import require_ngn_wallet_eligible
 from app.core.config import settings
 from app.database.database import get_db
-from app.models.paystack import PaystackCustomer, PaystackDeposit
+from app.models.paystack import PaystackCustomer, PaystackDeposit, PaystackVirtualAccount
 from app.models.user import User
 from app.paystack.client import enabled, mode, valid_signature
-from app.paystack.customers import assign_account, customer_record, reconcile_account
+from app.paystack.customers import DVA_CONSENT_VERSION, assign_account, customer_record, reconcile_account
 from app.paystack.deposits import finalize, initialize, summary
 from app.paystack.reconciliation import EVENTS, persist_event
 
@@ -28,6 +28,10 @@ class InitializeRequest(BaseModel):
     )
 
 
+class DedicatedAccountConsent(BaseModel):
+    consent_version: Literal["paystack-dva-v1"]
+
+
 @router.post("/customer")
 def create_customer(
     user: User = Depends(require_ngn_wallet_eligible), db: Session = Depends(get_db),
@@ -40,7 +44,12 @@ def create_customer(
 
 def account_summary(row) -> dict:
     return {
-        "status": row.status if row else "not_started",
+        "status": row.status if row else "consent_required",
+        "consent_required": not bool(
+            row and (row.status == "active" or row.consent_version == DVA_CONSENT_VERSION)
+        ),
+        "consented_at": row.consented_at if row else None,
+        "last_reconciled_at": row.last_reconciled_at if row else None,
         "account_number": row.number if row and row.status == "active" else None,
         "bank_name": row.bank_name if row and row.status == "active" else None,
         "account_name": row.account_name if row and row.status == "active" else None,
@@ -49,10 +58,11 @@ def account_summary(row) -> dict:
 
 @router.post("/virtual-account")
 def create_virtual_account(
-    response: Response, user: User = Depends(require_ngn_wallet_eligible), db: Session = Depends(get_db),
+    payload: DedicatedAccountConsent, response: Response,
+    user: User = Depends(require_ngn_wallet_eligible), db: Session = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "no-store"
-    result = account_summary(assign_account(db, user))
+    result = account_summary(assign_account(db, user, consent_version=payload.consent_version))
     db.commit()
     return result
 
@@ -65,7 +75,12 @@ def get_virtual_account(
     if not settings.PAYSTACK_DVA_ENABLED:
         raise HTTPException(503, "Virtual accounts are unavailable. Use hosted checkout.")
     customer = db.get(PaystackCustomer, (user.id, current))
-    result = account_summary(reconcile_account(db, customer) if customer else None)
+    account = db.get(PaystackVirtualAccount, (user.id, current))
+    if customer:
+        account = reconcile_account(db, customer) or account
+    if account is not None and account.consent_version == DVA_CONSENT_VERSION and account.dispatch_started_at is None:
+        account = assign_account(db, user, consent_version=DVA_CONSENT_VERSION)
+    result = account_summary(account)
     if result["status"] == "not_started":
         job = db.scalar(text("""
             SELECT status FROM paystack_account_jobs WHERE user_id=:user AND mode=:mode

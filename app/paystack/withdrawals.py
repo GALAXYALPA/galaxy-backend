@@ -35,14 +35,21 @@ STATES = {
 }
 
 
-def summary(row: PaystackWithdrawal) -> dict:
-    return {
+def summary(row: PaystackWithdrawal, beneficiary=None) -> dict:
+    result = {
         "reference": row.reference, "beneficiary_id": row.beneficiary_id,
         "amount_kobo": row.amount_kobo, "fee_kobo": row.fee_kobo,
         "total_debit_kobo": row.amount_kobo + row.fee_kobo, "currency": "NGN",
         "status": row.status, "transaction_id": row.transaction_id,
         "refund_transaction_id": row.refund_id, "created_at": row.created_at,
     }
+    if beneficiary is not None:
+        result.update({
+            "recipient_name": beneficiary.account_name,
+            "bank_name": beneficiary.bank_name,
+            "account_last4": beneficiary.account_number[-4:],
+        })
+    return result
 
 
 QUOTE_AUDIENCE = "alpa-paystack-withdrawal-quote"

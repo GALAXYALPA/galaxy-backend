@@ -14,6 +14,7 @@ from app.paystack.client import CUSTOMER_CODE, REFERENCE, enabled
 from app.paystack.customers import provider_id, reconcile_account
 from app.paystack.deposits import finalize, ngn_wallet
 from app.paystack.withdrawals import TRANSFER_EVENTS, reconcile as reconcile_transfer, reconcile_withdrawals
+from app.core.config import settings
 
 
 ASSIGNMENT_EVENTS = {"dedicatedaccount.assign.success", "dedicatedaccount.assign.failed"}
@@ -119,7 +120,7 @@ def reconcile_batch(db: Session, limit: int = 20) -> dict:
     now = datetime.now(timezone.utc)
     stats = {"events_processed": 0, "events_deferred": 0, "deposits_checked": 0}
     # One event per transaction lets multiple workers share the inbox and limits lock duration.
-    for _ in range(limit):
+    for _ in range(min(limit, settings.PAYSTACK_DEPOSIT_RECONCILE_BATCH)):
         event = db.scalar(select(PaystackEvent).where(
             PaystackEvent.mode == current, PaystackEvent.processed.is_(False), PaystackEvent.retry_at <= now,
         ).order_by(PaystackEvent.retry_at, PaystackEvent.id).limit(1).with_for_update(skip_locked=True))
@@ -138,9 +139,11 @@ def reconcile_batch(db: Session, limit: int = 20) -> dict:
 
     references = db.scalars(select(PaystackDeposit.reference).where(
         PaystackDeposit.mode == current, PaystackDeposit.status.in_(("pending", "held")),
-        or_(PaystackDeposit.checked_at.is_(None), PaystackDeposit.checked_at <= now - timedelta(minutes=5)),
+        or_(PaystackDeposit.checked_at.is_(None), PaystackDeposit.checked_at <= now - timedelta(
+            seconds=settings.PAYSTACK_DEPOSIT_RECONCILE_INTERVAL_SECONDS
+        )),
     ).order_by(PaystackDeposit.checked_at.asc().nulls_first(), PaystackDeposit.created_at)
-      .limit(limit)).all()
+      .limit(min(limit, settings.PAYSTACK_DEPOSIT_RECONCILE_BATCH))).all()
     for reference in references:
         try:
             finalize(db, reference)

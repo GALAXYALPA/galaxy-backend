@@ -12,13 +12,19 @@ from sqlalchemy.orm import Session
 
 from app.auth.transaction_pin import check_transaction_pin
 from app.bytid import lock_user
-from app.auth.ngn import has_ngn_eligibility
+from app.auth.ngn import has_ngn_eligibility, ngn_approval
 from app.core.config import settings
 from app.models.paystack_withdrawal import PaystackWithdrawal, TransactionPinAttempts
 from app.models.transaction import Transaction
 from app.models.user import User
 from app.paystack.banks import resolve
-from app.paystack.beneficiaries import bind_recipient, eligible_recipient, get_beneficiary, withdrawals_enabled
+from app.paystack.beneficiaries import (
+    beneficiary_ineligibility_reason,
+    bind_recipient,
+    eligible_recipient,
+    get_beneficiary,
+    withdrawals_enabled,
+)
 from app.paystack.client import api, enabled
 from app.paystack.customers import provider_id
 from app.paystack.deposits import ngn_wallet
@@ -100,15 +106,15 @@ def withdrawal_quote(db: Session, user: User, beneficiary_id: UUID, amount: int)
     approved = has_ngn_eligibility(db, user.id)
     if not approved:
         reasons.append("ngn_eligibility_required")
-    beneficiary_eligible = False
+    beneficiary_reason = beneficiary_ineligibility_reason(beneficiary, ngn_approval(db, user.id))
+    beneficiary_eligible = beneficiary_reason is None
     if approved:
         try:
             eligible_recipient(db, beneficiary)
-            beneficiary_eligible = True
         except HTTPException:
-            pass
+            beneficiary_eligible = False
     if not beneficiary_eligible:
-        reasons.append("beneficiary_ineligible")
+        reasons.append(beneficiary_reason or "beneficiary_ineligible")
     if not user.transaction_pin_hash:
         reasons.append("pin_required")
     pin_attempts = db.get(TransactionPinAttempts, user.id)

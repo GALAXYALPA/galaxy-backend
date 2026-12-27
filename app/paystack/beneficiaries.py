@@ -34,20 +34,41 @@ def get_beneficiary(
 
 
 def beneficiary_summary(row: PaystackBeneficiary, approved_attempt: UUID | None) -> dict:
-    ready = bool(
-        row.ownership_review_status == "verified"
-        and row.ngn_approval_id == approved_attempt
-        and row.recipient_code and row.recipient_id is not None
-    )
+    reason = beneficiary_ineligibility_reason(row, approved_attempt)
+    ready = reason is None
+    ownership_status = row.ownership_review_status or "pending_review"
     return {
         "id": row.id, "bank_code": row.bank_code, "bank_name": row.bank_name,
         "account_last4": row.account_number[-4:], "account_name": row.account_name,
+        "ownership_review_status": ownership_status,
+        "withdrawal_eligible": ready,
+        "withdrawal_eligibility_reason": reason,
         "status": (
-            "verified" if ready else
-            row.ownership_review_status if row.ownership_review_status in {"rejected", "revoked"} else
+            "verified" if ownership_status == "verified" else
+            ownership_status if ownership_status in {"rejected", "revoked"} else
             "pending_review"
         ),
     }
+
+
+def beneficiary_ineligibility_reason(row: PaystackBeneficiary, approved_attempt: UUID | None) -> str | None:
+    ownership_status = row.ownership_review_status or "pending_review"
+    if ownership_status == "pending_review":
+        return "ownership_review_pending"
+    if ownership_status == "rejected":
+        return "ownership_review_rejected"
+    if ownership_status == "revoked":
+        return "ownership_review_revoked"
+    if ownership_status != "verified":
+        return "ownership_review_required"
+    # Both values can legitimately be null when optional NGN BytID is off and
+    # no separate NGN approval decision exists. Eligibility is enforced by the
+    # caller's independent has_ngn_eligibility check.
+    if row.ngn_approval_id != approved_attempt:
+        return "ngn_approval_changed"
+    if not row.recipient_code or row.recipient_id is None:
+        return "provider_recipient_unavailable"
+    return None
 
 
 def save_beneficiary(db: Session, user_id: UUID, bank_code: str, account_number: str) -> PaystackBeneficiary:
@@ -60,6 +81,7 @@ def save_beneficiary(db: Session, user_id: UUID, bank_code: str, account_number:
         row = PaystackBeneficiary(
             id=uuid4(), user_id=user_id, bank_code=bank.code, bank_name=bank.name,
             account_number=account_number, account_name=name,
+            ownership_review_status="pending_review",
         )
         db.add(row)
     return row
@@ -106,6 +128,14 @@ def approve_beneficiary(db: Session, row: PaystackBeneficiary, confirmed_name: s
 
 def eligible_recipient(db: Session, row: PaystackBeneficiary) -> None:
     approval = ngn_approval(db, row.user_id)
-    if (row.ownership_review_status != "verified" or row.ngn_approval_id != approval
-            or not row.recipient_code or row.recipient_id is None):
-        raise HTTPException(403, "This beneficiary needs ownership approval for the current NGN wallet verification.")
+    reason = beneficiary_ineligibility_reason(row, approval)
+    if reason is not None:
+        messages = {
+            "ownership_review_pending": "Bank beneficiary ownership review is pending.",
+            "ownership_review_rejected": "Bank beneficiary ownership review was rejected.",
+            "ownership_review_revoked": "Bank beneficiary ownership approval was revoked.",
+            "ownership_review_required": "Bank beneficiary ownership review is required.",
+            "ngn_approval_changed": "NGN wallet approval changed. Review this beneficiary again.",
+            "provider_recipient_unavailable": "Paystack recipient mapping is unavailable.",
+        }
+        raise HTTPException(403, messages[reason])

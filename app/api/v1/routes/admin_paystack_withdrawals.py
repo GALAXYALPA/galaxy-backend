@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from pydantic import AwareDatetime, BaseModel, Field
-from sqlalchemy import select, text
+from sqlalchemy import String, cast, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,7 @@ from app.bytid import lock_user
 from app.database.database import get_db
 from app.models.admin import Admin
 from app.models.paystack_withdrawal import PaystackBeneficiary, PaystackWithdrawal
+from app.models.user import User
 from app.paystack.beneficiaries import approve_beneficiary, beneficiary_summary, get_beneficiary
 from app.paystack.withdrawals import dispatch, reconcile, summary
 from app.services.admin_audit import create_admin_audit_log
@@ -79,6 +80,7 @@ def withdrawal_report_query(
 def review_beneficiaries(
     response: Response,
     user_id: UUID | None = None, status: str | None = Query(None, pattern=r"^(pending_review|verified|rejected|revoked)$"),
+    search: str | None = Query(None, min_length=2, max_length=120),
     offset: int = Query(0, ge=0),
     admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
 ):
@@ -88,12 +90,45 @@ def review_beneficiaries(
         query = query.where(PaystackBeneficiary.user_id == user_id)
     if status is not None:
         query = query.where(PaystackBeneficiary.ownership_review_status == status)
+    if search is not None:
+        needle = search.strip()
+        if needle:
+            terms = [
+                PaystackBeneficiary.account_name.ilike(f"%{needle}%"),
+                PaystackBeneficiary.bank_name.ilike(f"%{needle}%"),
+                cast(PaystackBeneficiary.user_id, String) == needle,
+                User.email.ilike(f"%{needle}%"),
+                User.phone.ilike(f"%{needle}%"),
+                User.first_name.ilike(f"%{needle}%"),
+                User.last_name.ilike(f"%{needle}%"),
+            ]
+            digits = "".join(character for character in needle if character.isdigit())
+            if len(digits) >= 4:
+                terms.append(PaystackBeneficiary.account_number.like(f"%{digits[-4:]}"))
+            query = query.join(User, User.id == PaystackBeneficiary.user_id).where(or_(*terms))
     rows = db.scalars(query.order_by(PaystackBeneficiary.created_at.desc(), PaystackBeneficiary.id).offset(offset).limit(100))
     result = []
     for row in rows:
         approval = ngn_approval(db, row.user_id)
         result.append(beneficiary_review_summary(row, approval))
     return result
+
+
+@router.get("/beneficiaries/counts")
+def beneficiary_review_counts(
+    response: Response,
+    admin: Admin = Depends(require_super_admin), db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    rows = db.execute(
+        select(PaystackBeneficiary.ownership_review_status, func.count())
+        .group_by(PaystackBeneficiary.ownership_review_status)
+    ).all()
+    counts = {"pending_review": 0, "verified": 0, "rejected": 0, "revoked": 0}
+    for status, count in rows:
+        if status in counts:
+            counts[status] = count
+    return counts
 
 
 def notify_beneficiary_customer(db: Session, row: PaystackBeneficiary, audit_id: UUID, *, title: str, message: str) -> None:

@@ -55,6 +55,25 @@ class DeploymentModeTests(unittest.TestCase):
         config = hosted_settings()
         validate_hosted(config)
 
+    def test_bigisub_live_dispatch_is_paused_by_default(self):
+        config = hosted_settings()
+        validate_hosted(config)
+        self.assertFalse(config.BIGISUB_LIVE_DISPATCH_ENABLED)
+
+    def test_bigisub_dispatch_cannot_be_enabled_without_provider_purchase_enablement(self):
+        config = hosted_settings(BIGISUB_LIVE_DISPATCH_ENABLED=True)
+        validate_hosted(config)
+        self.assertFalse(config.BIGISUB_LIVE_DISPATCH_ENABLED)
+
+    def test_bigisub_reconciliation_is_bounded_by_validated_settings(self):
+        config = hosted_settings(BIGISUB_RECONCILIATION_BATCH=5,
+                                 BIGISUB_RECONCILIATION_MAX_ATTEMPTS=8,
+                                 BIGISUB_RECONCILIATION_BASE_SECONDS=30)
+        self.assertEqual(config.BIGISUB_RECONCILIATION_MAX_ATTEMPTS, 8)
+        self.assertEqual(config.BIGISUB_RECONCILIATION_BASE_SECONDS, 30)
+        with self.assertRaises(ValueError):
+            hosted_settings(BIGISUB_RECONCILIATION_BATCH=51)
+
     def test_missing_optional_provider_credentials_do_not_block_hosted_startup_when_disabled(self):
         config = hosted_settings(
             PAYSTACK_SECRET_KEY=SecretStr(""),

@@ -13,6 +13,8 @@ from app.models.bigisub_catalogue import BigisubCatalogueProduct
 from app.bigisub.service import BigisubService
 from app.database.database import get_db
 from app.models.product_price import ProductPriceVersion
+from app.core.config import settings
+from app.bigisub.purchases import PurchaseProvider, purchase_provider
 
 
 router = APIRouter(
@@ -70,7 +72,7 @@ def purchase_airtime(
     payload: AirtimePurchaseRequest,
     current_user=Depends(get_current_user),
 ):
-    raise HTTPException(503, "Utility purchases are currently disabled.")
+    raise HTTPException(409, "Direct airtime purchases are not accepted. Use the approved product quote and confirmation workflow at /api/v1/utilities.")
 
 
 
@@ -84,6 +86,7 @@ def get_data_plans(
     current_user=Depends(get_current_user),
     service: BigisubService = Depends(get_bigisub_service),
     db: Session = Depends(get_db),
+    provider: PurchaseProvider | None = Depends(purchase_provider),
 ):
     response.headers["Cache-Control"] = "no-store"
     try:
@@ -145,6 +148,14 @@ def get_data_plans(
             and terms.promotion_starts_at <= datetime.now(timezone.utc)
             < terms.promotion_expires_at
         )
+        provider_service_ready = bool(provider and getattr(provider, "product_available", lambda _: False)("data"))
+        purchase_available = bool(settings.BIGISUB_PURCHASES_ENABLED and provider_service_ready
+                                  and settings.BIGISUB_LIVE_DISPATCH_ENABLED)
+        unavailable_reason = None if purchase_available else (
+            "provider_purchases_disabled" if not settings.BIGISUB_PURCHASES_ENABLED else
+            "service_not_verified_or_provider_configuration_unavailable" if not provider_service_ready else
+            "live_dispatch_paused"
+        )
         data.append({
             **{key: plan[key] for key in (
                 "id", "network", "network_name", "plantype", "size", "plan_volume", "validity",
@@ -156,6 +167,8 @@ def get_data_plans(
             "total_kobo": total,
             "amount": f"{total // 100}.{total % 100:02d}",
             "plan_disabled": False,
+            "purchase_available": purchase_available,
+            "purchase_unavailable_reason": unavailable_reason,
             "featured": terms.featured and promotion_live,
             "promotion_active": promotion_live,
             "promotion_price_kobo": terms.promotion_price_kobo if promotion_live else None,
@@ -275,4 +288,4 @@ def purchase_electricity(
     payload: ElectricityPurchaseRequest,
     current_user=Depends(get_current_user),
 ):
-    raise HTTPException(503, "Utility purchases are currently disabled.")
+    raise HTTPException(409, "Direct electricity purchases are not accepted. Use the approved product quote and confirmation workflow at /api/v1/utilities.")

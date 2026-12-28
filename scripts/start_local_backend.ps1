@@ -53,6 +53,7 @@ $env:PAYSTACK_WITHDRAWALS_ENABLED = 'false'
 $env:MONNIFY_WITHDRAWALS_ENABLED = 'false'
 $env:TOPIFY_SANDBOX_ENABLED = 'false'
 $env:BIGISUB_PURCHASES_ENABLED = 'false'
+$env:BIGISUB_LIVE_DISPATCH_ENABLED = 'false'
 $env:BIGISUB_VERIFIED_SERVICES = ''
 $env:CHANGENOW_LIVE_ENABLED = 'false'
 $env:CHANGENOW_WEBHOOK_ALLOW_UNSIGNED = 'false'
@@ -79,6 +80,7 @@ if ($BigisubCatalogueReadOnly) {
     Remove-Item Env:BIGISUB_API_KEY -ErrorAction SilentlyContinue
     Remove-Item Env:BIGISUB_BASE_URL -ErrorAction SilentlyContinue
     $env:BIGISUB_PURCHASES_ENABLED = 'false'
+    $env:BIGISUB_LIVE_DISPATCH_ENABLED = 'false'
     $env:BIGISUB_VERIFIED_SERVICES = ''
     Write-Host 'BigiSub catalogue-only mode selected. Existing local configuration may perform documented catalogue GETs; purchases remain disabled.' -ForegroundColor Yellow
 }

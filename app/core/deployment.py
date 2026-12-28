@@ -172,6 +172,10 @@ def _disable_optional_provider_capabilities(config: Settings) -> dict[str, str]:
         unavailable["bigisub"] = "provider_configuration_unverified"
         config.BIGISUB_PURCHASES_ENABLED = False
 
+    if config.BIGISUB_LIVE_DISPATCH_ENABLED and not config.BIGISUB_PURCHASES_ENABLED:
+        unavailable["bigisub_live_dispatch"] = "provider_purchases_disabled"
+        config.BIGISUB_LIVE_DISPATCH_ENABLED = False
+
     if config.CHANGENOW_LIVE_ENABLED and (
         config.CHANGENOW_BASE_URL.rstrip("/") != "https://api.changenow.io"
         or not _present(config.CHANGENOW_API_KEY)
@@ -232,6 +236,9 @@ def _validate_authorized_provider_config(config: Settings) -> None:
                 or not _present(config.BIGISUB_MERCHANT_PIN)
                 or not config.BIGISUB_VERIFIED_SERVICES.strip()):
             raise RuntimeError("Enabled BigiSub configuration is incomplete or uses an unverified origin.")
+
+    if config.BIGISUB_LIVE_DISPATCH_ENABLED and not config.BIGISUB_PURCHASES_ENABLED:
+        raise RuntimeError("BigiSub live dispatch requires separately enabled and verified provider purchases.")
 
     if config.CHANGENOW_LIVE_ENABLED:
         if (config.CHANGENOW_BASE_URL.rstrip("/") != "https://api.changenow.io"

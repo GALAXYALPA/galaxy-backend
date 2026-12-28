@@ -2379,6 +2379,12 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         from app.main import app
         app.dependency_overrides[purchase_provider] = lambda: adapter
         self.addCleanup(app.dependency_overrides.pop, purchase_provider)
+        purchase_mode = patch("app.core.config.settings.BIGISUB_PURCHASES_ENABLED", True)
+        dispatch_mode = patch("app.core.config.settings.BIGISUB_LIVE_DISPATCH_ENABLED", True)
+        purchase_mode.start()
+        dispatch_mode.start()
+        self.addCleanup(dispatch_mode.stop)
+        self.addCleanup(purchase_mode.stop)
 
         stale = quote("08000000000")
         self.assertEqual(self.client.post(pricing, headers=self.admin_headers,
@@ -2452,6 +2458,11 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         from app.main import app
         from app.models.finance import FinanceJournal
         from app.services.finance import balances, post_journal
+        purchase_mode = patch("app.core.config.settings.BIGISUB_PURCHASES_ENABLED", True)
+        dispatch_mode = patch("app.core.config.settings.BIGISUB_LIVE_DISPATCH_ENABLED", True)
+        purchase_mode.start()
+        dispatch_mode.start()
+        self.addCleanup(dispatch_mode.stop)
 
         user_id, customer, _ = self.customer("utility-wire-customer", ngn=True)
         self.fund_fixture_wallet(user_id, "100.00")
@@ -2521,6 +2532,79 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             self.assertEqual(actual["provider_cost"] - before["provider_cost"], 5000)
             self.assertEqual(actual["treasury"], before["treasury"])
             self.assertEqual(len(db.scalars(select(FinanceJournal).where(FinanceJournal.kind == "utility_sale")).all()), 2)
+
+    def test_zzzz_utility_readback_is_bounded_and_never_resubmits(self):
+        from datetime import datetime, timedelta, timezone
+        from app.bigisub.purchases import PurchaseObservation
+        from app.bigisub.reconciliation import reconcile_batch
+        from app.bigisub.catalogue import UtilityProduct
+        from app.core.config import settings
+        from app.models.utility_intent import UtilityIntent
+
+        user_id, _, _ = self.customer("utility-readback-bounded", ngn=True)
+        product = "bigisub.airtime.readback-fixture"
+        utility = UtilityProduct(service="airtime", network=1, label="Readback test").model_dump()
+        terms = {"previous_version": 0, "active": True, "utility": utility,
+                 "provider_cost_kobo": 700, "selling_price_kobo": 1000,
+                 "fee_kobo": 0, "minimum_kobo": 1000, "maximum_kobo": 1000}
+        self.seed_bigisub_catalogue(product, utility, 700, 1000, 1000)
+        saved = self.client.post(f"admin/pricing/{product}", headers=self.admin_headers, json=terms)
+        self.assertEqual(saved.status_code, 201, saved.text)
+        intent_id = uuid4()
+        with self.session.begin() as db:
+            # Earlier scenarios intentionally leave pending synthetic orders.
+            # Exhaust them so this assertion exercises only its own fixture.
+            db.execute(text("UPDATE utility_intents SET reconciliation_attempts = 2 "
+                            "WHERE state IN ('pending', 'uncertain') AND provider_id IS NOT NULL"))
+            db.add(UtilityIntent(
+                id=intent_id, user_id=user_id, product=product, price_version=1,
+                recipient="08000000031", face_kobo=1000, cost_kobo=700,
+                selling_kobo=1000, fee_kobo=0, state="pending",
+                provider_id="readback-processing-fixture", wallet_transaction=None,
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+            ))
+
+        class ReadbackProvider:
+            checks = 0
+            submits = 0
+
+            def verify(self, reference):
+                self.checks += 1
+                return PurchaseObservation(reference, product, "08000000031", 700, "processing")
+
+            def submit(self, intent):
+                self.submits += 1
+                raise AssertionError("Reconciliation must never dispatch a new supplier purchase.")
+
+        provider = ReadbackProvider()
+        with (patch.object(settings, "BIGISUB_PURCHASES_ENABLED", True),
+              patch.object(settings, "BIGISUB_LIVE_DISPATCH_ENABLED", False),
+              patch.object(settings, "BIGISUB_RECONCILIATION_MAX_ATTEMPTS", 2),
+              patch.object(settings, "BIGISUB_RECONCILIATION_BASE_SECONDS", 5)):
+            with self.session() as db:
+                first = reconcile_batch(db, provider, limit=1)
+            self.assertEqual((first["checked"], first["pending"]), (1, 1))
+            with self.session() as db:
+                early = reconcile_batch(db, provider, limit=1)
+            self.assertEqual(early["checked"], 0)
+            with self.session.begin() as db:
+                row = db.get(UtilityIntent, intent_id)
+                row.reconciliation_checked_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+            with self.session() as db:
+                second = reconcile_batch(db, provider, limit=1)
+            self.assertEqual((second["checked"], second["pending"]), (1, 1))
+            with self.session.begin() as db:
+                row = db.get(UtilityIntent, intent_id)
+                row.reconciliation_checked_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+            with self.session() as db:
+                exhausted = reconcile_batch(db, provider, limit=1)
+            self.assertEqual(exhausted["checked"], 0)
+        self.assertEqual(provider.checks, 2)
+        self.assertEqual(provider.submits, 0)
+        with self.session() as db:
+            row = db.get(UtilityIntent, intent_id)
+            self.assertEqual(row.reconciliation_attempts, 2)
+            self.assertEqual(row.state, "pending")
 
     def test_zzzzzz_utility_reversal_requires_evidence_and_independent_approval(self):
         from datetime import datetime, timedelta, timezone

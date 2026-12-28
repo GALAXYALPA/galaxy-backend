@@ -1,4 +1,5 @@
 import unittest
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -10,6 +11,62 @@ from app.api.v1.routes.utilities import ConfirmBody, confirm
 from app.bigisub.purchases import dispatch, reserve
 from app.core.config import settings
 from app.bigisub.reconciliation import retry_delay
+from app.bigisub.adapter import BigisubAdapter
+from app.bigisub.errors import ProviderUncertain
+from app.api.v1.routes.admin_bigisub import _build_wallet_response
+
+
+class BigiSubLiquidityTests(unittest.TestCase):
+    def adapter_for(self, data):
+        class Wire:
+            def request(self, method, path, **kwargs):
+                self.last_request = (method, path)
+                return data
+
+        wire = Wire()
+        adapter = BigisubAdapter(wire, "1234", lambda *_: None, lambda *_: {})
+        return adapter, wire
+
+    def test_available_balance_subtracts_documented_pending_commitments_exactly(self):
+        adapter, wire = self.adapter_for({"balance": "15430.50", "pending_amount": "30.25"})
+        self.assertEqual(adapter.available_balance_kobo(), 1_540_025)
+        self.assertEqual(wire.last_request, ("GET", "/financial/wallet/balance/"))
+
+    def test_zero_supplier_balance_is_valid_but_negative_available_balance_fails_closed(self):
+        adapter, _ = self.adapter_for({"balance": "0", "pending_amount": "0"})
+        self.assertEqual(adapter.available_balance_kobo(), 0)
+        adapter, _ = self.adapter_for({"balance": "12.00", "pending_amount": "12.01"})
+        with self.assertRaises(ProviderUncertain):
+            adapter.available_balance_kobo()
+
+    def test_malformed_supplier_balance_fails_closed(self):
+        for data in (
+            {"balance": None, "pending_amount": "0"},
+            {"balance": "1.001", "pending_amount": "0"},
+            {"balance": "NaN", "pending_amount": "0"},
+            {"balance": "1", "pending_amount": "-1"},
+        ):
+            adapter, _ = self.adapter_for(data)
+            with self.subTest(data=data), self.assertRaises(ProviderUncertain):
+                adapter.available_balance_kobo()
+
+    def test_admin_wallet_reports_spendable_balance_separately(self):
+        response = _build_wallet_response({
+            "id": 1, "username": "merchant", "email": "merchant@example.invalid",
+            "full_name": "Synthetic Merchant", "balance": "1000.00",
+            "pending_amount": "125.50", "referal_balance": "0", "user_type": "Corporate",
+        })
+        self.assertEqual(response.available_balance, Decimal("874.50"))
+
+    def test_admin_wallet_rejects_inconsistent_provider_balance(self):
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException) as caught:
+            _build_wallet_response({
+                "id": 1, "username": "merchant", "email": "merchant@example.invalid",
+                "full_name": "Synthetic Merchant", "balance": "100.00",
+                "pending_amount": "101.00", "referal_balance": "0", "user_type": "Corporate",
+            })
+        self.assertEqual(caught.exception.status_code, 502)
 
 
 class BigiSubDispatchSafetyTests(unittest.TestCase):

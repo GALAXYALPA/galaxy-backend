@@ -105,6 +105,35 @@ class BigisubAdapter:
             raise ProviderUncertain()
         return catalogue
 
+    def available_balance_kobo(self) -> int:
+        """Return documented spendable supplier balance in integer minor units.
+
+        BigiSub documents balance and pending_amount as Naira values and defines
+        available spend as balance minus pending_amount. A malformed or
+        contradictory response is ambiguous and must block a purchase.
+        """
+        data = self.wire.request("GET", "/financial/wallet/balance/")
+        if not isinstance(data, dict):
+            raise ProviderUncertain()
+
+        def amount(value):
+            if isinstance(value, bool) or not isinstance(value, (int, str, Decimal)):
+                raise ProviderUncertain()
+            try:
+                parsed = Decimal(str(value))
+                minor = parsed * 100
+            except (InvalidOperation, ValueError, OverflowError) as exc:
+                raise ProviderUncertain() from exc
+            if not parsed.is_finite() or parsed < 0 or minor != minor.to_integral_value():
+                raise ProviderUncertain()
+            return int(minor)
+
+        balance = amount(data.get("balance"))
+        pending = amount(data.get("pending_amount"))
+        if pending > balance:
+            raise ProviderUncertain()
+        return balance - pending
+
     def product_available(self, service):
         return (service in self.approved_services and service in STATUS_SERVICE
                 and (service not in {"exam", "recharge", "electricity"} or self.receipt_cipher is not None))

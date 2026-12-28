@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.auth.admin import get_current_admin
 from app.bigisub.service import BigisubService
+from app.core.config import settings
 from app.models.admin import Admin
 from app.schemas.admin_bigisub import (
     AdminBigisubStatusResponse,
@@ -28,15 +29,26 @@ def _build_wallet_response(data: dict) -> AdminBigisubWalletResponse:
             detail="Bigisub wallet response does not contain valid data",
         )
 
+    try:
+        balance = Decimal(str(data["balance"]))
+        pending = Decimal(str(data["pending_amount"]))
+        if (not balance.is_finite() or not pending.is_finite() or balance < 0
+                or pending < 0 or pending > balance):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Bigisub wallet response has invalid balance information",
+        ) from exc
+
     return AdminBigisubWalletResponse(
         id=data.get("id"),
         username=data.get("username"),
         email=data.get("email"),
         full_name=data.get("full_name"),
-        balance=Decimal(str(data.get("balance", "0"))),
-        pending_amount=Decimal(
-            str(data.get("pending_amount", "0"))
-        ),
+        balance=balance,
+        pending_amount=pending,
+        available_balance=balance - pending,
         referal_balance=Decimal(
             str(data.get("referal_balance", "0"))
         ),
@@ -117,9 +129,14 @@ def admin_get_bigisub_status(
                 full_name="",
                 balance=Decimal("0"),
                 pending_amount=Decimal("0"),
+                available_balance=Decimal("0"),
                 referal_balance=Decimal("0"),
                 user_type="",
             ),
+            purchases_enabled=settings.BIGISUB_PURCHASES_ENABLED,
+            live_dispatch_enabled=settings.BIGISUB_LIVE_DISPATCH_ENABLED,
+            verified_services=[item.strip() for item in settings.BIGISUB_VERIFIED_SERVICES.split(",") if item.strip()],
+            low_balance_threshold_kobo=settings.BIGISUB_LOW_BALANCE_THRESHOLD_KOBO,
         )
 
     if not isinstance(response, dict):
@@ -146,6 +163,10 @@ def admin_get_bigisub_status(
                 referal_balance=Decimal("0"),
                 user_type="",
             ),
+            purchases_enabled=settings.BIGISUB_PURCHASES_ENABLED,
+            live_dispatch_enabled=settings.BIGISUB_LIVE_DISPATCH_ENABLED,
+            verified_services=[item.strip() for item in settings.BIGISUB_VERIFIED_SERVICES.split(",") if item.strip()],
+            low_balance_threshold_kobo=settings.BIGISUB_LOW_BALANCE_THRESHOLD_KOBO,
         )
 
     wallet = _build_wallet_response(response.get("data"))
@@ -158,6 +179,10 @@ def admin_get_bigisub_status(
             "Bigisub provider is connected",
         ),
         wallet=wallet,
+        purchases_enabled=settings.BIGISUB_PURCHASES_ENABLED,
+        live_dispatch_enabled=settings.BIGISUB_LIVE_DISPATCH_ENABLED,
+        verified_services=[item.strip() for item in settings.BIGISUB_VERIFIED_SERVICES.split(",") if item.strip()],
+        low_balance_threshold_kobo=settings.BIGISUB_LOW_BALANCE_THRESHOLD_KOBO,
     )
 
 

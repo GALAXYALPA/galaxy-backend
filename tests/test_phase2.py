@@ -2321,6 +2321,10 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         class MockBigisub:
             count = 0
             outcome = "pending"
+            balance_kobo = 100000
+
+            def available_balance_kobo(self):
+                return self.balance_kobo
 
             def supports(self, product, recipient, face_kobo):
                 return product == "bigisub.airtime.fixture"
@@ -2386,6 +2390,15 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.addCleanup(dispatch_mode.stop)
         self.addCleanup(purchase_mode.stop)
 
+        adapter.balance_kobo = 0
+        low_liquidity = quote("08000000008")
+        denied = confirm(low_liquidity)
+        self.assertEqual(denied.status_code, 503, denied.text)
+        self.assertIn("liquidity", denied.json()["detail"].lower())
+        self.assertEqual(adapter.count, 0)
+        self.assertEqual(self.client.get("wallet", headers=headers).json()["balance"], "100.00")
+        adapter.balance_kobo = 100000
+
         stale = quote("08000000000")
         self.assertEqual(self.client.post(pricing, headers=self.admin_headers,
                                           json={**terms, "previous_version": 1}).status_code, 201)
@@ -2448,6 +2461,85 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             self.assertEqual(actual["treasury"], 10000)
 
 
+    def test_zzzzzz_utility_supplier_liquidity_serializes_concurrent_reservations(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from app.bigisub.errors import ProviderUncertain
+        from app.bigisub.catalogue import UtilityProduct
+        from app.bigisub.purchases import purchase_provider
+        from app.core.config import settings
+        from app.main import app
+        from app.models.utility_intent import UtilityIntent
+        from app.services.finance import post_journal
+        from sqlalchemy import func
+
+        class UncertainProvider:
+            submissions = 0
+
+            def supports(self, product, recipient, face_kobo):
+                return product == "bigisub.airtime.liquidity-lock"
+
+            def available_balance_kobo(self):
+                return self.balance_kobo
+
+            def submit(self, intent):
+                self.submissions += 1
+                raise ProviderUncertain()
+
+        provider = UncertainProvider()
+        with self.session() as db:
+            existing_reservations = db.scalar(
+                select(func.coalesce(func.sum(UtilityIntent.cost_kobo), 0)).where(
+                    UtilityIntent.state.in_(("dispatching", "pending", "uncertain")),
+                )
+            ) or 0
+        # Other isolated integration cases may deliberately leave synthetic
+        # pending purchases. Cover those first, then leave room for exactly one
+        # of these two concurrent reservations.
+        provider.balance_kobo = int(existing_reservations) + 1000
+        user_id, customer, _ = self.customer("utility-liquidity-race", ngn=True)
+        self.fund_fixture_wallet(user_id, "100.00")
+        with self.session.begin() as db:
+            post_journal(db, reference="fixture-utility-liquidity-customer", kind="fixture",
+                         description="Synthetic customer wallet backing",
+                         entries={"restricted_funds": 10000, "customer_liability": -10000})
+            post_journal(db, reference="fixture-utility-liquidity-provider", kind="fixture",
+                         description="Synthetic supplier funds for concurrency test",
+                         entries={"provider_prepaid": 10000, "opening_equity": -10000})
+        product = "bigisub.airtime.liquidity-lock"
+        spec = UtilityProduct(service="airtime", network=1, label="Synthetic airtime")
+        self.seed_bigisub_catalogue(product, spec.model_dump(), 700, 1000, 1000)
+        terms = {"previous_version": 0, "active": True, "utility": spec.model_dump(),
+                 "provider_cost_kobo": 700, "selling_price_kobo": 1000, "fee_kobo": 100,
+                 "minimum_kobo": 1000, "maximum_kobo": 1000}
+        self.assertEqual(self.client.post(f"admin/pricing/{product}", headers=self.admin_headers,
+                                          json=terms).status_code, 201)
+        app.dependency_overrides[purchase_provider] = lambda: provider
+        self.addCleanup(app.dependency_overrides.pop, purchase_provider)
+        purchase_mode = patch.object(settings, "BIGISUB_PURCHASES_ENABLED", True)
+        dispatch_mode = patch.object(settings, "BIGISUB_LIVE_DISPATCH_ENABLED", True)
+        purchase_mode.start()
+        dispatch_mode.start()
+        self.addCleanup(dispatch_mode.stop)
+        self.addCleanup(purchase_mode.stop)
+
+        def quote_and_confirm(recipient):
+            quote_response = self.client.post("utilities/quote", headers=customer,
+                                               json={"product": product, "recipient": recipient,
+                                                     "face_kobo": 1000})
+            self.assertEqual(quote_response.status_code, 201, quote_response.text)
+            return self.client.post(
+                f"utilities/purchases/{quote_response.json()['reference']}/confirm",
+                headers=customer, json={"transaction_pin": "1234"},
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(quote_and_confirm, ("08000000801", "08000000802")))
+        self.assertEqual(sorted(response.status_code for response in responses), [202, 503],
+                         [(response.status_code, response.text) for response in responses])
+        self.assertEqual(provider.submissions, 1)
+        self.assertIn("liquidity", next(response.json()["detail"] for response in responses
+                                          if response.status_code == 503).lower())
+
     def test_zzzzz_wire_adapter_quotes_and_posts_one_verified_sale(self):
         from datetime import datetime, timedelta, timezone
         import httpx
@@ -2467,9 +2559,12 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         user_id, customer, _ = self.customer("utility-wire-customer", ngn=True)
         self.fund_fixture_wallet(user_id, "100.00")
         with self.session.begin() as db:
-            before = balances(db)
+            before = {"service_revenue": 0, "provider_cost": 0, "treasury": 0, **balances(db)}
             post_journal(db, reference="fixture-wire-wallet", kind="fixture", description="Synthetic wallet backing",
                          entries={"restricted_funds": 10000, "customer_liability": -10000})
+            post_journal(db, reference="fixture-wire-provider-funding", kind="fixture",
+                         description="Synthetic provider balance for isolated adapter test",
+                         entries={"provider_prepaid": 10000, "opening_equity": -10000})
         recipient = "08000000123"
         product = "bigisub.airtime.wire-mtn"
         spec = UtilityProduct(service="airtime", label="MTN airtime", network=1)
@@ -2482,6 +2577,10 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
 
         def provider(request):
             calls.append((request.method, request.url.path))
+            if request.url.path.endswith("/financial/wallet/balance/"):
+                return httpx.Response(200, json={"success": True, "data": {
+                    "balance": "1000.00", "pending_amount": "0.00",
+                }})
             data = {"status": "successful", "amount": "50", "phone_number": recipient}
             if request.method == "POST":
                 data["transaction_id"] = "wire-fixture-sale"
@@ -2525,7 +2624,7 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             result = self.client.post(path, headers=customer, json={"transaction_pin": "1234"})
             self.assertEqual(result.status_code, 202, result.text)
             self.assertEqual(result.json()["status"], "fulfilled")
-        self.assertEqual([method for method, _ in calls], ["POST", "GET"])
+        self.assertEqual([method for method, _ in calls], ["GET", "POST", "GET"])
         with self.session() as db:
             actual = balances(db)
             self.assertEqual(actual["service_revenue"] - before["service_revenue"], -5300)

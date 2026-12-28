@@ -107,6 +107,7 @@ class Settings(BaseSettings):
     # supplier purchases stay paused until an operator separately approves release.
     BIGISUB_LIVE_DISPATCH_ENABLED: bool = False
     BIGISUB_VERIFIED_SERVICES: str = ""
+    BIGISUB_LOW_BALANCE_THRESHOLD_KOBO: int = Field(default=0, ge=0, le=10**15)
     BIGISUB_RECONCILIATION_BATCH: int = Field(default=5, ge=1, le=50)
     BIGISUB_RECONCILIATION_MAX_ATTEMPTS: int = Field(default=8, ge=1, le=20)
     BIGISUB_RECONCILIATION_BASE_SECONDS: int = Field(default=30, ge=5, le=3600)

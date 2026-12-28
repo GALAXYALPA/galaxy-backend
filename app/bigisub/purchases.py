@@ -5,7 +5,7 @@ from typing import Protocol
 from uuid import UUID
 
 from fastapi import Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -23,7 +23,7 @@ from app.models.user import User
 from app.models.utility_intent import UtilityIntent
 from app.models.wallet import Wallet
 from app.services.finance import post_journal
-from app.wallet.service import WalletService
+from app.wallet.service import WalletService, ensure_spendable
 
 
 SERVICE_TYPES = frozenset({"airtime", "data", "electricity", "cable", "exam", "recharge", "smile", "betting"})
@@ -52,6 +52,7 @@ class ProviderSubmission:
 
 class PurchaseProvider(Protocol):
     def supports(self, product: str, recipient: str, face_kobo: int) -> bool: ...
+    def available_balance_kobo(self) -> int: ...
     def submit(self, intent: UtilityIntent) -> str: ...
     def verify(self, provider_id: str) -> PurchaseObservation: ...
 
@@ -102,6 +103,39 @@ def preflight(provider, intent):
         raise HTTPException(422, str(exc)) from exc
     except ProviderUncertain as exc:
         raise HTTPException(502, "The provider could not verify the utility request.") from exc
+
+
+def assert_supplier_liquidity(db: Session, provider: PurchaseProvider, cost_kobo: int) -> None:
+    """Serialize supplier balance checks and hold active utility reservations.
+
+    The transaction-scoped advisory lock makes this check atomic across backend
+    workers. The provider's pending amount is already removed from its spendable
+    balance. Locally reserved submissions without a provider reference are also
+    held back while the local purchase is still active. This is conservative
+    when a provider's pending-amount snapshot also includes that transaction,
+    but cannot overstate spendable supplier funds during provider propagation.
+    """
+    try:
+        if db.get_bind().dialect.name != "postgresql":
+            raise HTTPException(503, "Supplier liquidity checks require PostgreSQL locking.")
+        db.execute(text("SELECT pg_advisory_xact_lock(914013606)"))
+        get_balance = getattr(provider, "available_balance_kobo", None)
+        if get_balance is None:
+            raise ProviderUncertain()
+        available_kobo = get_balance()
+        if type(available_kobo) is not int or available_kobo < 0:
+            raise ProviderUncertain()
+        reserved_active_kobo = db.scalar(
+            select(func.coalesce(func.sum(UtilityIntent.cost_kobo), 0)).where(
+                UtilityIntent.state.in_(("dispatching", "pending", "uncertain")),
+            )
+        ) or 0
+        if available_kobo < reserved_active_kobo + cost_kobo:
+            raise HTTPException(503, "BigiSub merchant liquidity is insufficient for this purchase.")
+    except HTTPException:
+        raise
+    except ProviderUncertain as exc:
+        raise HTTPException(503, "BigiSub merchant liquidity could not be verified.") from exc
 
 
 def locked_intent(db: Session, identifier: UUID, user_id: UUID | None = None) -> UtilityIntent:
@@ -182,6 +216,10 @@ def reserve(
                        .execution_options(populate_existing=True))
     if wallet is None or wallet.currency != "NGN" or wallet.status.lower() != "active":
         raise HTTPException(409, "An active NGN wallet is required.")
+    if wallet.balance < Decimal(intent.total).scaleb(-2):
+        raise HTTPException(400, "Insufficient wallet balance.")
+    ensure_spendable(db, wallet.id)
+    assert_supplier_liquidity(db, provider, intent.cost_kobo)
     reference = f"utility-{intent.id}"
     transaction = WalletService.debit(
         db, wallet_id=wallet.id, amount=Decimal(intent.total).scaleb(-2), reference=reference,

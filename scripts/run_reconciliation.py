@@ -10,6 +10,8 @@ import os
 from sqlalchemy import text
 
 from app.changenow.reconciliation import reconcile_batch
+from app.bigisub.purchases import purchase_provider
+from app.bigisub.reconciliation import reconcile_batch as reconcile_bigisub
 from app.core.config import settings
 from app.core.deployment import readiness, validate_preview
 from app.database.database import SessionLocal, engine
@@ -45,6 +47,11 @@ def run():
                 result["changenow"] = reconcile_batch(session, limit=5)
         with SessionLocal() as db:
             result["paystack_account_jobs"] = work_accounts(db)
+        # Explicit opt-in readback only. It never submits a BigiSub purchase.
+        # Verified terminal results use the shared idempotent accounting path.
+        if os.environ.get("ALPA_CRON_BIGISUB_READBACK") == "true":
+            with SessionLocal() as session:
+                result["bigisub_readback"] = reconcile_bigisub(session, purchase_provider(session))
         try:
             paystack_enabled()
         except HTTPException:

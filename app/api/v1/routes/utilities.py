@@ -116,14 +116,22 @@ def products(
         current_cost = catalogue.provider_cost_kobo
         if current_cost is not None and total < current_cost + verified_terms.minimum_profit_kobo:
             continue
-        if not provider or (availability and config and not availability(config["service"])):
-            continue
+        provider_service_ready = bool(provider and availability and config and availability(config["service"]))
+        if not settings.BIGISUB_PURCHASES_ENABLED:
+            unavailable_reason = "provider_purchases_disabled"
+        elif not provider_service_ready:
+            unavailable_reason = "service_not_verified_or_provider_configuration_unavailable"
+        elif not settings.BIGISUB_LIVE_DISPATCH_ENABLED:
+            unavailable_reason = "live_dispatch_paused"
+        else:
+            unavailable_reason = None
         minimum = terms["minimum_kobo"]
         maximum = terms["maximum_kobo"]
         result.append({"product": item.product, "minimum_kobo": minimum,
                        "maximum_kobo": maximum,
                        **customer_catalogue_price(terms), **product,
-                       "purchase_available": True})
+                       "purchase_available": unavailable_reason is None,
+                       "purchase_unavailable_reason": unavailable_reason})
     return result
 
 
@@ -136,13 +144,18 @@ def quote_utility(
     if body.product.split(".")[1] not in SERVICE_TYPES:
         raise HTTPException(404, "Utility product not found.")
     # The provider's readiness is explicit. A priced quote never authorizes a live purchase.
-    available = provider is not None and provider.supports(body.product, body.recipient, body.face_kobo)
+    provider_available = provider is not None and provider.supports(body.product, body.recipient, body.face_kobo)
+    available = provider_available and settings.BIGISUB_LIVE_DISPATCH_ENABLED
     intent = quote(db, user, body.product, body.recipient, body.face_kobo)
-    if available and hasattr(provider, "preflight") and not has_ngn_eligibility(db, user.id):
+    if provider_available and hasattr(provider, "preflight") and not has_ngn_eligibility(db, user.id):
         raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
-    prepared = preflight(provider, intent) if available else None
+    prepared = preflight(provider, intent) if provider_available else None
     validation = prepared[2] if prepared else None
     result = {**summary(intent), "purchase_available": available,
+              "purchase_unavailable_reason": (None if available else
+                  "provider_purchases_disabled" if not settings.BIGISUB_PURCHASES_ENABLED else
+                  "live_dispatch_paused" if provider_available else
+                  "service_not_verified_or_provider_configuration_unavailable"),
               "verified_recipient_name": validation.get("customer_name") if validation else None}
     db.commit()
     return result
@@ -155,7 +168,9 @@ def confirm(
 ):
     response.headers["Cache-Control"] = "no-store"
     if provider is None:
-        raise HTTPException(503, "Utility purchases are currently disabled.")
+        raise HTTPException(503, "BigiSub provider configuration is unavailable for this service.")
+    if not settings.BIGISUB_LIVE_DISPATCH_ENABLED:
+        raise HTTPException(503, "Live utility purchases are paused. Your wallet will not be debited.")
     pin = body.transaction_pin.get_secret_value()
     if not pin.isascii() or not pin.isdecimal():
         raise HTTPException(422, "Enter a four-digit transaction PIN.")
@@ -226,10 +241,22 @@ def admin_catalogue(
                       .where(ProductPriceVersion.product.like("bigisub.%")).distinct(ProductPriceVersion.product)
                       .order_by(ProductPriceVersion.product, ProductPriceVersion.version.desc()).offset(offset).limit(100))
     availability = getattr(provider, "product_available", lambda _: False)
-    return [{"product": row.product, "version": row.version, "terms": row.terms,
-             "purchase_available": bool(row.terms.get("utility") and row.terms["active"]
-                                        and availability(row.terms["utility"]["service"]))}
-            for row in rows]
+    result = []
+    for row in rows:
+        service = (row.terms.get("utility") or {}).get("service")
+        provider_verified = bool(row.terms.get("utility") and row.terms["active"]
+                                 and service and availability(service))
+        available = provider_verified and settings.BIGISUB_LIVE_DISPATCH_ENABLED
+        reason = None if available else (
+            "live_dispatch_paused" if provider_verified else
+            "service_not_verified_or_provider_configuration_unavailable"
+        )
+        result.append({"product": row.product, "version": row.version, "terms": row.terms,
+                       "provider_service_verified": provider_verified,
+                       "live_dispatch_enabled": settings.BIGISUB_LIVE_DISPATCH_ENABLED,
+                       "purchase_available": available,
+                       "purchase_unavailable_reason": reason})
+    return result
 
 
 @router.get("/admin/utilities/discovery/{service}")

@@ -1,7 +1,7 @@
 ﻿import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, ForeignKeyConstraint, JSON, String, func
+from sqlalchemy import BigInteger, DateTime, ForeignKey, ForeignKeyConstraint, Integer, JSON, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.base import Base
@@ -28,6 +28,8 @@ class UtilityIntent(Base):
     wallet_transaction: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"), unique=True)
     refund_transaction: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"), unique=True)
     fulfillment: Mapped[dict | None] = mapped_column(JSON)
+    reconciliation_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    reconciliation_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

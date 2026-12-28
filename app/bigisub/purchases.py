@@ -149,6 +149,8 @@ def quote(db: Session, user: User, product: str, recipient: str, face: int) -> U
 def reserve(
     db: Session, user: User, identifier: UUID, pin: str, provider: PurchaseProvider,
 ) -> tuple[UtilityIntent, bool, object | None]:
+    if not settings.BIGISUB_LIVE_DISPATCH_ENABLED:
+        raise HTTPException(503, "Live utility purchases are paused. You can browse approved prices, but no supplier transaction will be sent.")
     check_transaction_pin(db, user, pin)
     if not has_ngn_eligibility(db, user.id):
         raise HTTPException(403, "NGN wallet eligibility requirements are not satisfied.")
@@ -200,6 +202,15 @@ def reserve(
 
 def dispatch(db: Session, intent: UtilityIntent, provider: PurchaseProvider, prepared=None) -> UtilityIntent:
     identifier = intent.id
+    if not settings.BIGISUB_LIVE_DISPATCH_ENABLED:
+        row = locked_intent(db, identifier)
+        # A previously reserved request is preserved for investigation. Never
+        # convert a possible external submission into a refund just because
+        # dispatch was administratively paused.
+        if row.state == "dispatching":
+            row.state = "uncertain"
+            db.commit()
+        return row
     try:
         submission = provider.submit(intent, prepared) if prepared is not None else provider.submit(intent)
         provider_id = submission.reference if isinstance(submission, ProviderSubmission) else submission

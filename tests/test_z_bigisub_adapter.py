@@ -77,16 +77,73 @@ class AdapterTests(TestCase):
 
         adapter = BigisubAdapter(BigisubTransport("fixture-token", transport=httpx.MockTransport(fixture)),
                                  "9876", lambda *args: spec, lambda _: {}, approved_services={"airtime"})
-        # Import after the PostgreSQL integration test has already initialized its
-        # test configuration. The adapter's value objects have no database access.
+        # BigiSub's airtime amount field is face value. The 96% supplier rate is
+        # the separately approved merchant price recorded with this quoted intent.
         intent = SimpleNamespace(product="bigisub.airtime.mtn", recipient="08000000001",
                                  id=uuid4(), user_id=uuid4(), price_version=1, face_kobo=5000,
-                                 cost_kobo=5000, provider_id="mock-airtime", fulfillment={})
+                                 cost_kobo=4800, provider_id="mock-airtime", fulfillment={})
         submission = adapter.submit(intent)
-        self.assertTrue(submission.verified_cost)
+        self.assertFalse(submission.verified_cost)
+        self.assertTrue(submission.verified_amount)
         self.assertEqual(submission.reference, "mock-airtime")
+        intent.fulfillment = {
+            "submission_cost_verified": submission.verified_cost,
+            "submission_amount_verified": submission.verified_amount,
+            "submission_expected_amount_kobo": intent.face_kobo,
+            "submission_supplier_cost_kobo": intent.cost_kobo,
+        }
         self.assertEqual(adapter.verify_intent(intent).status, "successful")
         self.assertEqual(seen, ["/api/v2/vtu/airtime/purchase/", "/api/v2/anubis/transactions/mock-airtime/"])
+
+        # A fully priced supplier charge equal to face value remains valid too.
+        # It uses the same face-value provider contract without assuming a discount.
+        undiscounted = SimpleNamespace(
+            product="bigisub.airtime.mtn", recipient="08000000001", id=uuid4(), user_id=uuid4(),
+            price_version=1, face_kobo=5000, cost_kobo=5000,
+            provider_id="mock-airtime", fulfillment={},
+        )
+        no_discount = adapter.submit(undiscounted)
+        self.assertTrue(no_discount.verified_amount)
+        self.assertFalse(no_discount.verified_cost)
+        undiscounted.fulfillment = {
+            "submission_cost_verified": no_discount.verified_cost,
+            "submission_amount_verified": no_discount.verified_amount,
+            "submission_expected_amount_kobo": undiscounted.face_kobo,
+            "submission_supplier_cost_kobo": undiscounted.cost_kobo,
+        }
+        self.assertEqual(adapter.verify_intent(undiscounted).cost_kobo, 5000)
+        self.assertEqual(len(seen), 4)
+
+    def test_airtime_status_amount_mismatch_remains_uncertain(self):
+        from app.bigisub.adapter import BigisubAdapter
+        from app.bigisub.errors import ProviderUncertain
+
+        recipient = "08000000001"
+        spec = UtilityProduct(service="airtime", label="MTN Airtime", network=1)
+
+        def fixture(_request):
+            return httpx.Response(200, json={"success": True, "data": {
+                "tranx_id": "mock-airtime-mismatch", "service_type": "airtime",
+                "status": "successful", "amount": "49.99", "phone_number": recipient,
+                "timestamp": "2026-01-01T12:00:00",
+            }})
+
+        adapter = BigisubAdapter(
+            BigisubTransport("fixture-token", transport=httpx.MockTransport(fixture)),
+            "9876", lambda *args: spec, lambda _: {}, approved_services={"airtime"},
+        )
+        intent = SimpleNamespace(
+            product="bigisub.airtime.mtn", recipient=recipient, face_kobo=5000, cost_kobo=4800,
+            provider_id="mock-airtime-mismatch", price_version=1,
+            fulfillment={
+                "submission_cost_verified": False,
+                "submission_amount_verified": True,
+                "submission_expected_amount_kobo": 5000,
+                "submission_supplier_cost_kobo": 4800,
+            },
+        )
+        with self.assertRaises(ProviderUncertain):
+            adapter.verify_intent(intent)
 
     def test_non_airtime_purchase_wire_contracts_and_voucher_receipts(self):
         from app.bigisub.adapter import BigisubAdapter, fields_for
@@ -168,6 +225,7 @@ class AdapterTests(TestCase):
                 submission = adapter.submit(intent, prepared)
                 self.assertEqual(submission.reference, "fixture-order")
                 self.assertTrue(submission.verified_cost)
+                self.assertTrue(submission.verified_amount)
                 self.assertEqual(calls[-1], path)
                 if secret:
                     self.assertEqual(cipher.open(intent.id, submission.private_receipt["sealed_voucher"]), secret)

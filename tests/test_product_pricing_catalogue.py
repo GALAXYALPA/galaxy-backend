@@ -126,6 +126,35 @@ class ProductPricingCatalogueTests(unittest.TestCase):
                        maximum_kobo=100000, utility={"service": "airtime", "network": 1,
                        "label": "MTN airtime"})
 
+    def test_active_variable_airtime_requires_supplier_rate_evidence(self):
+        with self.assertRaises(ValidationError):
+            PriceTerms(active=True, fixed_markup_kobo=20, minimum_kobo=2500, maximum_kobo=50000,
+                       utility={"service": "airtime", "network": 1, "label": "MTN airtime"})
+
+    def test_airtime_supplier_rate_and_customer_discount_use_integer_kobo(self):
+        terms = PriceTerms(
+            active=True, airtime_supplier_cost_bps=9600,
+            airtime_supplier_rate_evidence="merchant-dashboard-rate-2026-12",
+            airtime_customer_discount_bps=200, minimum_profit_kobo=1,
+            minimum_kobo=2500, maximum_kobo=50000,
+            utility={"service": "airtime", "network": 1, "label": "MTN airtime"},
+        )
+        # Supplier cost rounds upward and customer discount rounds downward.
+        self.assertEqual(terms.cost(2501), 2401)
+        self.assertEqual(terms.calculate(2501), (2451, 2451))
+
+    def test_custom_airtime_rate_requires_evidence_and_cannot_apply_to_data(self):
+        with self.assertRaises(ValidationError):
+            PriceTerms(active=False, airtime_supplier_cost_bps=9600,
+                       minimum_kobo=2500, maximum_kobo=50000,
+                       utility={"service": "airtime", "network": 1, "label": "MTN airtime"})
+        with self.assertRaises(ValidationError):
+            PriceTerms(active=False, airtime_supplier_cost_bps=9600,
+                       airtime_supplier_rate_evidence="verified-dashboard-rate",
+                       minimum_kobo=2500, maximum_kobo=50000,
+                       utility={"service": "data", "network": 1, "plan": 123,
+                                "label": "MTN data"})
+
     def test_customer_catalogue_projection_excludes_supplier_cost_and_margin(self):
         terms = PriceTerms(active=True, provider_cost_kobo=50000, fixed_markup_kobo=500,
                            minimum_kobo=50000, maximum_kobo=50000,

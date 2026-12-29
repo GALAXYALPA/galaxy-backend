@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import socket
 import sys
-import unittest
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
 
@@ -16,6 +15,15 @@ def _guard_database_target() -> None:
     parsed = make_url(url)
     if parsed.host != "127.0.0.1" or not (parsed.database or "").startswith("phase2_test_"):
         raise SystemExit("Refusing test run: DB must be loopback and named phase2_test_*.")
+    try:
+        expected_host_port = int(os.environ.get("PHASE2_TEST_HOST_PORT", ""))
+    except ValueError:
+        raise SystemExit("Refusing test run: an explicitly verified local PostgreSQL port is required.") from None
+    if parsed.port != expected_host_port or not 1 <= expected_host_port <= 65535:
+        raise SystemExit("Refusing test run: URL host port does not match the verified PostgreSQL listener.")
+    expected_user = os.environ.get("PHASE2_TEST_DATABASE_USER", "")
+    if expected_user not in {"alpa_test", "alpa_local_user"} or parsed.username != expected_user:
+        raise SystemExit("Refusing test run: database role is not an approved local integration-test role.")
     if os.environ.get("DATABASE_URL") != url:
         raise SystemExit("Refusing test run: DATABASE_URL must exactly match the isolated test URL.")
     engine = create_engine(url, pool_pre_ping=True, connect_args={"connect_timeout": 5})
@@ -25,8 +33,10 @@ def _guard_database_target() -> None:
                 SELECT current_database(), current_user, session_user,
                        host(inet_server_addr()), inet_server_port()
             """)).one()
-            if row[0] != parsed.database or row[1] != "alpa_test" or row[2] != "alpa_test":
+            if row[0] != parsed.database or row[1] != expected_user or row[2] != expected_user:
                 raise SystemExit("Refusing test run: connected PostgreSQL database or role identity did not match.")
+            if os.environ.get("PHASE2_TEST_NATIVE_POSTGRES") == "true" and (row[3] != "127.0.0.1" or row[4] != 5432):
+                raise SystemExit("Refusing test run: native PostgreSQL server identity was not loopback:5432.")
             if inspect(connection).get_table_names():
                 raise SystemExit("Refusing test run: database is not empty before integration initialization.")
     finally:
@@ -63,22 +73,6 @@ def _block_non_loopback_connections() -> None:
     socket.socket.connect_ex = guarded_connect_ex
 
 
-def _filter_suite(suite: unittest.TestSuite, text: str, excluded: tuple[str, ...]) -> unittest.TestSuite:
-    result = unittest.TestSuite()
-    for item in suite:
-        if isinstance(item, unittest.TestSuite):
-            nested = _filter_suite(item, text, excluded)
-            if nested.countTestCases():
-                result.addTests(nested)
-        else:
-            identifier = item.id().casefold()
-            if any(marker.casefold() in identifier for marker in excluded):
-                continue
-            if not text or text.casefold() in identifier:
-                result.addTest(item)
-    return result
-
-
 def main() -> int:
     _guard_database_target()
     _block_non_loopback_connections()
@@ -89,13 +83,25 @@ def main() -> int:
     pattern = os.environ.get("PHASE2_TEST_PATTERN", "test*.py")
     test_name = os.environ.get("PHASE2_TEST_NAME", "")
     excluded = tuple(filter(None, os.environ.get("PHASE2_TEST_EXCLUDE", "").split(",")))
-    suite = unittest.TestLoader().discover("tests", pattern=pattern, top_level_dir="tests")
-    suite = _filter_suite(suite, test_name, excluded)
-    if not suite.countTestCases():
-        print("No tests matched the requested Phase 2 selection.", file=sys.stderr)
-        return 2
-    result = unittest.TextTestRunner(verbosity=2).run(suite)
-    return 0 if result.wasSuccessful() else 1
+    import pytest
+
+    test_root = repo_root / "tests"
+    if pattern == "test_phase2.py":
+        targets = [str(test_root / pattern)]
+    elif pattern == "test*.py":
+        targets = [str(test_root)]
+    else:
+        raise SystemExit("Refusing test run: unsupported guarded test discovery pattern.")
+
+    args = ["-q", "-ra", "--tb=short", *targets]
+    for marker in excluded:
+        if marker in {"test_phase2.", "tests.test_phase2.", "tests/test_phase2.py"}:
+            args.append(f"--ignore={test_root / 'test_phase2.py'}")
+        else:
+            raise SystemExit("Refusing test run: unsupported test exclusion marker.")
+    if test_name:
+        args.extend(["-k", test_name])
+    return int(pytest.main(args))
 
 
 if __name__ == "__main__":

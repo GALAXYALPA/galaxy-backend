@@ -31,6 +31,9 @@ class PriceTerms(BaseModel):
 
     active: bool
     provider_cost_kobo: Money | None = None
+    airtime_supplier_cost_bps: int | None = Field(default=None, ge=1, le=20_000)
+    airtime_supplier_rate_evidence: str | None = Field(default=None, min_length=5, max_length=200)
+    airtime_customer_discount_bps: int = Field(default=0, ge=0, le=10_000)
     selling_price_kobo: Money | None = None
     fixed_markup_kobo: Money = 0
     markup_bps: int = Field(default=0, ge=0, le=100_000)
@@ -55,15 +58,32 @@ class PriceTerms(BaseModel):
             raise ValueError("Variable-amount services must use a fixed or percentage markup, not a fixed selling price.")
         if self.selling_price_kobo is not None and (self.fixed_markup_kobo or self.markup_bps):
             raise ValueError("Set either an explicit selling price or a markup.")
-        cost = self.provider_cost_kobo if self.provider_cost_kobo is not None else (
-            self.minimum_kobo + (self.utility.provider_fee_kobo if self.utility else 0)
-        )
-        regular = self.selling_price_kobo
-        if regular is None:
-            regular = cost + self.fixed_markup_kobo + (cost * self.markup_bps + 5_000) // 10_000
-        if regular + self.fee_kobo < cost + self.minimum_profit_kobo:
-            raise ValueError("The configured price is below the minimum permitted gross profit.")
+        is_airtime = self.utility is not None and self.utility.service == "airtime"
+        if (self.airtime_supplier_cost_bps is not None or self.airtime_supplier_rate_evidence is not None) and not is_airtime:
+            raise ValueError("Verified airtime supplier rates apply only to airtime products.")
+        if self.airtime_supplier_cost_bps is None and self.airtime_supplier_rate_evidence is not None:
+            raise ValueError("An airtime supplier-rate evidence reference requires its verified rate.")
+        if self.airtime_supplier_cost_bps is not None and not self.airtime_supplier_rate_evidence:
+            raise ValueError("An airtime supplier rate requires its merchant pricing evidence reference.")
+        if self.airtime_supplier_cost_bps is not None and self.provider_cost_kobo is not None:
+            raise ValueError("Use the verified airtime supplier rate or a fixed supplier cost, not both.")
+        if self.active and is_airtime and self.minimum_kobo != self.maximum_kobo and (
+            self.airtime_supplier_cost_bps is None or not self.airtime_supplier_rate_evidence
+        ):
+            raise ValueError("Active variable-amount airtime requires a verified supplier rate and evidence reference.")
+        if self.airtime_customer_discount_bps and not is_airtime:
+            raise ValueError("Customer discount rates apply only to airtime products.")
+        if self.airtime_customer_discount_bps and self.selling_price_kobo is not None:
+            raise ValueError("Use a customer discount rate or a fixed selling price, not both.")
+        faces = {self.minimum_kobo, self.maximum_kobo}
+        for face in faces:
+            cost = self.cost(face)
+            regular = self._regular_selling(face, cost)
+            if regular + self.fee_kobo < cost + self.minimum_profit_kobo:
+                raise ValueError("The configured price is below the minimum permitted gross profit.")
         if self.promotion_active:
+            if is_airtime and self.minimum_kobo != self.maximum_kobo:
+                raise ValueError("Variable-amount airtime cannot use one fixed promotional price.")
             if (self.promotion_price_kobo is None or self.promotion_starts_at is None
                     or self.promotion_expires_at is None):
                 raise ValueError("An active promotion needs price, start, and expiry values.")
@@ -71,7 +91,7 @@ class PriceTerms(BaseModel):
             expiry = self.promotion_expires_at
             if start.tzinfo is None or expiry.tzinfo is None or start >= expiry:
                 raise ValueError("Promotion dates must include a timezone and start before expiry.")
-            normal = regular
+            normal = self._regular_selling(self.minimum_kobo, self.cost(self.minimum_kobo))
             if self.promotion_price_kobo < cost or self.promotion_price_kobo > normal:
                 raise ValueError("Promotional price must remain between provider cost and regular selling price.")
             if self.promotion_price_kobo + self.fee_kobo < cost + self.minimum_profit_kobo:
@@ -92,14 +112,25 @@ class PriceTerms(BaseModel):
     def cost(self, face_value_kobo: int) -> int:
         if self.provider_cost_kobo is not None:
             return self.provider_cost_kobo
-        return face_value_kobo + (self.utility.provider_fee_kobo if self.utility else 0)
+        cost = face_value_kobo
+        if self.utility is not None and self.utility.service == "airtime" \
+                and self.airtime_supplier_cost_bps is not None:
+            cost = (face_value_kobo * self.airtime_supplier_cost_bps + 9_999) // 10_000
+        return cost + (self.utility.provider_fee_kobo if self.utility else 0)
+
+    def _regular_selling(self, face_value_kobo: int, cost: int) -> int:
+        if self.selling_price_kobo is not None:
+            return self.selling_price_kobo
+        base = cost
+        if self.utility is not None and self.utility.service == "airtime":
+            discount = face_value_kobo * self.airtime_customer_discount_bps // 10_000
+            base = face_value_kobo - discount
+        markup = (cost * self.markup_bps + 5_000) // 10_000
+        return base + self.fixed_markup_kobo + markup
 
     def calculate(self, face_value_kobo: int) -> tuple[int, int]:
         cost = self.cost(face_value_kobo)
-        selling = self.selling_price_kobo
-        if selling is None:
-            markup = (cost * self.markup_bps + 5_000) // 10_000
-            selling = cost + self.fixed_markup_kobo + markup
+        selling = self._regular_selling(face_value_kobo, cost)
         if (self.promotion_active and self.promotion_price_kobo is not None
                 and self.promotion_starts_at is not None and self.promotion_expires_at is not None
                 and self.promotion_starts_at <= datetime.now(timezone.utc) < self.promotion_expires_at):
@@ -362,6 +393,9 @@ def _stored_pricing(row: ProductPriceVersion) -> dict:
     return {
         "product": row.product, "version": row.version, "created_at": row.created_at,
         "active": terms.active, "utility": row.terms.get("utility"),
+        "airtime_supplier_cost_bps": terms.airtime_supplier_cost_bps,
+        "airtime_supplier_rate_evidence": terms.airtime_supplier_rate_evidence,
+        "airtime_customer_discount_bps": terms.airtime_customer_discount_bps,
         "provider_cost_kobo": cost, "selling_price_kobo": selling,
         "fee_kobo": terms.fee_kobo, "total_kobo": total,
         "minimum_profit_kobo": terms.minimum_profit_kobo,

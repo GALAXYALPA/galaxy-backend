@@ -48,6 +48,7 @@ class ProviderSubmission:
     reference: str
     private_receipt: dict | None = None
     verified_cost: bool = False
+    verified_amount: bool = False
 
 
 class PurchaseProvider(Protocol):
@@ -269,7 +270,15 @@ def dispatch(db: Session, intent: UtilityIntent, provider: PurchaseProvider, pre
     row.provider_id = provider_id
     row.state = "pending"
     if isinstance(submission, ProviderSubmission):
-        row.fulfillment = {**(submission.private_receipt or {}), "submission_cost_verified": submission.verified_cost}
+        row.fulfillment = {
+            **(submission.private_receipt or {}),
+            "submission_cost_verified": submission.verified_cost,
+            "submission_amount_verified": submission.verified_amount,
+            "submission_expected_amount_kobo": (
+                row.face_kobo if row.product.split(".")[1] == "airtime" else row.cost_kobo
+            ),
+            "submission_supplier_cost_kobo": row.cost_kobo,
+        }
     try:
         db.commit()
     except IntegrityError:

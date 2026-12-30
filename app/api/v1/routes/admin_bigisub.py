@@ -1,4 +1,6 @@
+from datetime import datetime, timezone
 from decimal import Decimal
+import json
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
@@ -184,6 +186,74 @@ def admin_get_bigisub_status(
         verified_services=[item.strip() for item in settings.BIGISUB_VERIFIED_SERVICES.split(",") if item.strip()],
         low_balance_threshold_kobo=settings.BIGISUB_LOW_BALANCE_THRESHOLD_KOBO,
     )
+
+
+@router.get("/reconciliation/worker")
+def admin_get_bigisub_reconciliation_worker(
+    admin: Admin = Depends(get_current_admin),
+):
+    """Return the sanitized, expiring heartbeat from the utility-only worker."""
+    from redis import Redis
+    from redis.exceptions import RedisError
+
+    key = "alpa:worker:bigisub-utility-reconciliation:heartbeat:v1"
+    client = Redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=1,
+        socket_timeout=1,
+    )
+    try:
+        raw = client.get(key)
+    except RedisError:
+        return {
+            "enabled": settings.BIGISUB_RECONCILIATION_WORKER_ENABLED,
+            "status": "monitoring_unavailable",
+            "heartbeat": None,
+        }
+    finally:
+        client.close()
+
+    if raw is None:
+        return {
+            "enabled": settings.BIGISUB_RECONCILIATION_WORKER_ENABLED,
+            "status": "not_running" if settings.BIGISUB_RECONCILIATION_WORKER_ENABLED else "disabled",
+            "heartbeat": None,
+        }
+    try:
+        heartbeat = json.loads(raw)
+        checked_at = datetime.fromisoformat(heartbeat["checked_at"])
+        if checked_at.tzinfo is None:
+            raise ValueError
+        age_seconds = max(0, int((datetime.now(timezone.utc) - checked_at).total_seconds()))
+        if age_seconds > settings.BIGISUB_RECONCILIATION_INTERVAL_SECONDS * 3:
+            raise ValueError
+        safe = {
+            "checked_at": checked_at.isoformat(),
+            "cycle_status": heartbeat.get("cycle_status"),
+            "checked": heartbeat.get("checked", 0),
+            "fulfilled": heartbeat.get("fulfilled", 0),
+            "refunded": heartbeat.get("refunded", 0),
+            "pending": heartbeat.get("pending", 0),
+            "age_seconds": age_seconds,
+        }
+        if type(safe["checked"]) is not int or type(safe["fulfilled"]) is not int \
+                or type(safe["refunded"]) is not int or type(safe["pending"]) is not int:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return {
+            "enabled": settings.BIGISUB_RECONCILIATION_WORKER_ENABLED,
+            "status": "stale_or_invalid_heartbeat",
+            "heartbeat": None,
+        }
+    return {
+        "enabled": settings.BIGISUB_RECONCILIATION_WORKER_ENABLED,
+        "status": (
+            "disabled" if not settings.BIGISUB_RECONCILIATION_WORKER_ENABLED else
+            "healthy" if safe["cycle_status"] in ("ok", "disabled") else "degraded"
+        ),
+        "heartbeat": safe,
+    }
 
 
 @router.get("/data/plans")

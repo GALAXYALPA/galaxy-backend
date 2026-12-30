@@ -2548,7 +2548,8 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         from app.bigisub.purchases import purchase_provider
         from app.bigisub.transport import BigisubTransport
         from app.main import app
-        from app.models.finance import FinanceJournal
+        from app.models.finance import FinanceEntry, FinanceJournal
+        from app.models.utility_intent import UtilityIntent
         from app.services.finance import balances, post_journal
         purchase_mode = patch("app.core.config.settings.BIGISUB_PURCHASES_ENABLED", True)
         dispatch_mode = patch("app.core.config.settings.BIGISUB_LIVE_DISPATCH_ENABLED", True)
@@ -2569,6 +2570,8 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         product = "bigisub.airtime.wire-mtn"
         spec = UtilityProduct(service="airtime", label="MTN airtime", network=1)
         terms = {"previous_version": 0, "active": True, "utility": spec.model_dump(),
+                 "airtime_supplier_cost_bps": 9600,
+                 "airtime_supplier_rate_evidence": "synthetic-provider-rate-reference",
                  "fixed_markup_kobo": 200, "fee_kobo": 100, "minimum_kobo": 2500, "maximum_kobo": 5000}
         self.seed_bigisub_catalogue(product, spec.model_dump(), None, 2500, 5000)
         self.assertEqual(self.client.post(f"admin/pricing/{product}", headers=self.admin_headers, json=terms).status_code, 201)
@@ -2628,9 +2631,20 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         with self.session() as db:
             actual = balances(db)
             self.assertEqual(actual["service_revenue"] - before["service_revenue"], -5300)
-            self.assertEqual(actual["provider_cost"] - before["provider_cost"], 5000)
+            # The customer receives NGN 50 airtime (5,000 kobo face value),
+            # while the approved 96% supplier rate books NGN 48 (4,800 kobo).
+            # BigiSub's airtime response confirms face value, not its merchant
+            # discount, so the quote remains the supplier-cost authority.
+            self.assertEqual(actual["provider_cost"] - before["provider_cost"], 4800)
             self.assertEqual(actual["treasury"], before["treasury"])
             self.assertEqual(len(db.scalars(select(FinanceJournal).where(FinanceJournal.kind == "utility_sale")).all()), 2)
+            intent = db.scalar(select(UtilityIntent).where(UtilityIntent.provider_id == "wire-fixture-sale"))
+            sale_reference = f"utility-{intent.id}-settle"
+            sale_lines = dict(db.execute(select(FinanceEntry.account, FinanceEntry.signed_kobo).where(
+                FinanceEntry.journal == sale_reference)).all())
+            self.assertEqual(sum(sale_lines.values()), 0)
+            self.assertEqual(sale_lines, {"utility_payable": 5300, "service_revenue": -5300,
+                                          "provider_cost": 4800, "provider_reserved": -4800})
 
     def test_zzzz_utility_readback_is_bounded_and_never_resubmits(self):
         from datetime import datetime, timedelta, timezone
@@ -2707,10 +2721,11 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
 
     def test_zzzzzz_utility_reversal_requires_evidence_and_independent_approval(self):
         from datetime import datetime, timedelta, timezone
+        from decimal import Decimal
         from sqlalchemy import text
         from sqlalchemy.exc import DBAPIError
         from app.auth.security import create_access_token
-        from app.models import Admin
+        from app.models import Admin, Transaction
         from app.models.finance import FinanceEntry
         from app.models.utility_intent import UtilityIntent
         from app.services.finance import balances
@@ -2719,28 +2734,59 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
             operator_id = db.scalar(select(Admin.id).where(Admin.email == "finance@example.com"))
             purchase = db.scalar(select(UtilityIntent).where(UtilityIntent.provider_id == "wire-fixture-sale"))
             purchase_id = purchase.id
+            self.assertEqual((purchase.face_kobo, purchase.cost_kobo, purchase.total), (5000, 4800, 5300))
             customer = {"Authorization": "Bearer " + create_access_token(str(purchase.user_id))}
             before = balances(db)
         operator = {"Authorization": "Bearer " + create_access_token(str(operator_id))}
         now = datetime.now(timezone.utc)
         path = "admin/accounting"
         payload = {"kind": "utility_reversal", "purchase_id": str(purchase_id),
-                   "provider_reference": "wire-fixture-sale", "restoration_reference": "synthetic-credit-row", "restored_kobo": 5000,
-                   "occurred_at": (now - timedelta(minutes=2)).isoformat()}
-        self.assertEqual(self.client.post(path + "/cases", headers=customer, json=payload).status_code, 401)
+                   "provider_reference": "wire-fixture-sale", "restoration_reference": "synthetic-credit-row",
+                   "restored_kobo": 4800, "occurred_at": (now - timedelta(minutes=2)).isoformat()}
+        wrong_restoration = {**payload, "restoration_reference": "incorrect-face-value-restoration",
+                             "restored_kobo": 5000}
+        self.assertEqual(self.client.post(path + "/cases", headers=customer, json=wrong_restoration).status_code, 401)
         self.assertEqual(self.client.patch(f"admin/users/{purchase.user_id}/status", headers=operator,
                                            json={"is_active": False}).status_code, 403)
-        prepared = self.client.post(path + "/cases", headers=operator, json=payload)
-        self.assertEqual(prepared.status_code, 201, prepared.text)
-        case = prepared.json()
-        decision = path + "/cases/" + case["id"] + "/decision"
-        proof = {"source": "Synthetic BigiSub statement", "provenance": "Isolated test statement",
-                 "statement_reference": "synthetic-statement", "start": (now - timedelta(minutes=5)).isoformat(),
-                 "end": (now - timedelta(minutes=1)).isoformat(), "file_sha256": "a" * 64,
-                 "scope_sha256": case["scope_sha256"]}
-        evidence_id = self.client.post(path + "/evidence", headers=operator, json=proof).json()["id"]
+
+        def submit_reversal_case(case_payload):
+            prepared_case = self.client.post(path + "/cases", headers=operator, json=case_payload)
+            self.assertEqual(prepared_case.status_code, 201, prepared_case.text)
+            case_data = prepared_case.json()
+            decision_path = path + "/cases/" + case_data["id"] + "/decision"
+            proof_data = {"source": "Synthetic BigiSub statement", "provenance": "Isolated test statement",
+                          "statement_reference": case_payload["restoration_reference"],
+                          "start": (now - timedelta(minutes=5)).isoformat(),
+                          "end": (now - timedelta(minutes=1)).isoformat(), "file_sha256": "a" * 64,
+                          "scope_sha256": case_data["scope_sha256"]}
+            evidence_response = self.client.post(path + "/evidence", headers=operator, json=proof_data)
+            self.assertEqual(evidence_response.status_code, 201, evidence_response.text)
+            return case_data, decision_path, evidence_response.json()["id"]
+
+        # A statement claiming restoration of the face value cannot reverse
+        # the booked supplier cost. It must leave the customer and ledger intact.
+        _, bad_decision, bad_evidence = submit_reversal_case(wrong_restoration)
+        bad_approval = {"approved": True, "evidence_id": bad_evidence,
+                        "reason": "Incorrect supplier restoration amount"}
+        review = {"verified": True, "authentic": True, "coverage_complete": True,
+                  "reason": "Verified synthetic statement"}
+        with patch("app.core.config.settings.ACCOUNTING_POSTING_ENABLED", True):
+            self.assertEqual(self.client.post(path + "/evidence/" + str(bad_evidence) + "/review",
+                                              headers=self.admin_headers, json=review).status_code, 200)
+            rejected_restoration = self.client.post(bad_decision, headers=self.admin_headers, json=bad_approval)
+            self.assertEqual(rejected_restoration.status_code, 409, rejected_restoration.text)
+            self.assertIn("restoration must equal the booked provider cost", rejected_restoration.json()["detail"])
+        self.assertEqual(self.client.get(f"utilities/purchases/{purchase_id}", headers=customer).json()["status"],
+                         "fulfilled")
+
+        with self.session() as db:
+            self.assertIsNone(db.scalar(select(Transaction).where(
+                Transaction.reference == f"utility-{purchase_id}-reversal")))
+        wallet_before_refund = self.client.get("wallet", headers=customer)
+        self.assertEqual(wallet_before_refund.status_code, 200, wallet_before_refund.text)
+
+        case, decision, evidence_id = submit_reversal_case(payload)
         approval = {"approved": True, "evidence_id": evidence_id, "reason": "Verified full provider restoration"}
-        review = {"verified": True, "authentic": True, "coverage_complete": True, "reason": "Verified synthetic statement"}
         with patch("app.core.config.settings.ACCOUNTING_POSTING_ENABLED", True):
             self.assertEqual(self.client.post(decision, headers=operator, json=approval).status_code, 403)
             self.assertEqual(self.client.post(decision, headers=self.admin_headers, json=approval).status_code, 409)
@@ -2752,12 +2798,29 @@ with patch("app.paystack.client.httpx.request", side_effect=verify):
         self.assertEqual(self.client.get(f"utilities/purchases/{purchase_id}", headers=customer).json()["status"], "refunded")
         with self.session() as db:
             after = balances(db)
-            lines = list(db.scalars(select(FinanceEntry.signed_kobo).where(FinanceEntry.journal == result.json()["journal"])))
-            self.assertEqual(sum(lines), 0)
+            lines = dict(db.execute(select(FinanceEntry.account, FinanceEntry.signed_kobo).where(
+                FinanceEntry.journal == result.json()["journal"])).all())
+            self.assertEqual(sum(lines.values()), 0)
+            self.assertEqual(lines, {"utility_payable": -5300, "service_revenue": 5300,
+                                     "provider_cost": -4800, "provider_reserved": 4800})
             self.assertEqual(after["treasury"], before["treasury"])
             self.assertEqual(after["customer_liability"], before["customer_liability"] - 5300)
-            self.assertEqual(after.get("provider_cost", 0), before["provider_cost"] - 5000)
+            self.assertEqual(after["service_revenue"], before["service_revenue"] + 5300)
+            self.assertEqual(after.get("provider_cost", 0), before["provider_cost"] - 4800)
+            self.assertEqual(after.get("provider_prepaid", 0), before.get("provider_prepaid", 0) + 4800)
             self.assertEqual(db.get(UtilityIntent, purchase_id).state, "fulfilled")
+            refund = db.scalar(select(Transaction).where(Transaction.reference == f"utility-{purchase_id}-reversal"))
+            self.assertIsNotNone(refund)
+            self.assertEqual((refund.amount, refund.direction, refund.status), (Decimal("53.00"), "credit", "completed"))
+            self.assertEqual(len(list(db.scalars(select(Transaction.id).where(
+                Transaction.reference == f"utility-{purchase_id}-reversal")))), 1)
+            release_lines = dict(db.execute(select(FinanceEntry.account, FinanceEntry.signed_kobo).where(
+                FinanceEntry.journal == result.json()["release_journal"])).all())
+            self.assertEqual(sum(release_lines.values()), 0)
+            self.assertEqual(release_lines["customer_liability"], -5300)
+            self.assertEqual(release_lines["provider_prepaid"], 4800)
+        self.assertEqual(self.client.get("wallet", headers=customer).json()["balance"],
+                         str(Decimal(wallet_before_refund.json()["balance"]) + Decimal("53.00")))
         with self.assertRaises(DBAPIError):
             with self.session.begin() as db:
                 db.execute(text("UPDATE admin_audit_logs SET description = 'tampered'"))

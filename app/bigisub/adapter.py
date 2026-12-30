@@ -212,25 +212,27 @@ class BigisubAdapter:
         if not isinstance(data, dict):
             raise ProviderUncertain()
         identifier = provider_id(data.get("transaction_id"))
+        expected_amount = intent.face_kobo if spec.service == "airtime" else intent.cost_kobo
         try:
-            cost_matches = kobo(data.get(COST_FIELDS.get(spec.service, "amount"))) == intent.cost_kobo
+            amount_matches = kobo(data.get(COST_FIELDS.get(spec.service, "amount"))) == expected_amount
         except ProviderUncertain:
-            cost_matches = False
-        if cost_matches:
+            amount_matches = False
+        if amount_matches:
             recipient_field = RECIPIENT_FIELDS.get(spec.service)
             if recipient_field is not None and data.get(recipient_field) != intent.recipient:
-                cost_matches = False
-        if cost_matches and spec.service == "exam" and data.get("exam_type") != spec.code:
-            cost_matches = False
-        if cost_matches and spec.service in {"exam", "recharge"} and data.get("quantity") != 1:
-            cost_matches = False
+                amount_matches = False
+        if amount_matches and spec.service == "exam" and data.get("exam_type") != spec.code:
+            amount_matches = False
+        if amount_matches and spec.service in {"exam", "recharge"} and data.get("quantity") != 1:
+            amount_matches = False
         try:
-            receipt = self._voucher(spec.service, data) if cost_matches and data.get("status") == "successful" else {}
+            receipt = self._voucher(spec.service, data) if amount_matches and data.get("status") == "successful" else {}
         except ProviderUncertain:
             receipt = {}
         sealed = self.receipt_cipher.seal(intent.id, receipt) if receipt and self.receipt_cipher else None
         return ProviderSubmission(identifier, None if sealed is None else {"sealed_voucher": sealed},
-                                  verified_cost=cost_matches)
+                                  verified_cost=amount_matches and spec.service != "airtime",
+                                  verified_amount=amount_matches)
 
     @staticmethod
     def _voucher(service, data):
@@ -269,10 +271,27 @@ class BigisubAdapter:
         recipient_field = RECIPIENT_FIELDS.get(service)
         recipient_matches = (data.get(recipient_field) == intent.recipient if recipient_field else
                              context.get("submission_cost_verified") is True and reference is None)
-        confirmed_cost = (amount == intent.cost_kobo or (
-            reference is None and context.get("submission_cost_verified") is True
-            and service in {"electricity", "cable", "betting"} and amount == intent.face_kobo
-        ))
+        if service == "airtime":
+            # BigiSub's airtime purchase and status contracts report the
+            # requested face value in `amount`. The supplier cost is the
+            # approved, evidence-backed merchant rate saved in the quote,
+            # not the face-value field returned by this provider endpoint.
+            confirmed_cost = (
+                amount == intent.face_kobo
+                and (
+                    intent.cost_kobo == intent.face_kobo
+                    or (
+                        context.get("submission_amount_verified") is True
+                        and context.get("submission_expected_amount_kobo") == intent.face_kobo
+                        and context.get("submission_supplier_cost_kobo") == intent.cost_kobo
+                    )
+                )
+            )
+        else:
+            confirmed_cost = (amount == intent.cost_kobo or (
+                reference is None and context.get("submission_cost_verified") is True
+                and service in {"electricity", "cable", "betting"} and amount == intent.face_kobo
+            ))
         if not confirmed_cost or not recipient_matches:
             raise ProviderUncertain()
         placed = placement(data.get("timestamp"))
